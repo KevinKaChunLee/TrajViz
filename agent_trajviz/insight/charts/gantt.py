@@ -15,6 +15,7 @@ from ..palette import CHART_ACCENT, TOKEN_COLORS
 from ..timeline_agents import _legend_label, bind_timeline_agents
 from ..workflow_role import workflow_role
 from ._layout import _apply_chart_layout, _apply_dark, _fmt_duration
+from .usage import _stacked_header
 
 # Two-color scheme: the step body is the agent's own thinking time; tool
 # execution windows are overlaid in a contrasting color on the same lane.
@@ -173,7 +174,8 @@ def build_execution_gantt_chart(
     step is a bar from ``time_created_ms`` to ``time_completed_ms`` in seconds
     relative to the earliest step. Timed tool calls inside a step are overlaid
     in a second color, so bars overlapping across lanes expose parallel
-    sub-agent execution. ``axis_mode`` collapses long idle gaps (a weekend
+    sub-agent execution. A sub-agent's incoming prompt (the parent task
+    message) is not a lane. ``axis_mode`` collapses long idle gaps (a weekend
     away would otherwise flatten every work bar into invisibility); hover
     text always carries real times. Returns None when no step carries a
     creation timestamp — the caller hides the chart.
@@ -188,10 +190,11 @@ def build_execution_gantt_chart(
     t0 = min(_epoch_ms(s["time_created_ms"]) for _, s in timed)
     color_map, label_map, agent_id_of = bind_timeline_agents([step for _, step in valid])
 
-    # Lanes in palette order (main first); user prompts occupy no lane.
+    # Lanes in palette order (main first). Human prompts and the task
+    # message a parent sends into a sub-agent occupy no lane.
     lane_ids: list[str] = []
     for _, s in timed:
-        if workflow_role(s) == "user":
+        if workflow_role(s) in ("user", "task"):
             continue
         aid = agent_id_of(s)
         if aid not in lane_ids:
@@ -211,9 +214,12 @@ def build_execution_gantt_chart(
     tool_bars: list[tuple[str, float, float, str, int]] = []
     for position, s in timed:
         start_ms = _epoch_ms(s["time_created_ms"])
-        if workflow_role(s) == "user":
+        role = workflow_role(s)
+        if role == "user":
             preview = str(s.get("text_preview") or "").strip().replace("\n", " ")
             user_marks.append(((start_ms - t0) / 1000.0, preview[:80], position))
+            continue
+        if role == "task":
             continue
         end_ms = _step_end_ms(s, start_ms)
         if end_ms is None or end_ms <= start_ms:
@@ -287,6 +293,9 @@ def build_execution_gantt_chart(
                 ),
                 position,
             ))
+    drawn = {label for label, *_ in step_bars}
+    if drawn:
+        y_labels = [label for label in y_labels if label in drawn]
     axis = _IdleGapAxis(spans, [t for t, _, _ in user_marks], compress=axis_mode != GANTT_AXIS_WALLCLOCK)
     real_max = max((e for _, e in spans), default=0.0)
     if recorded_marks:
@@ -389,16 +398,19 @@ def build_execution_gantt_chart(
     if axis.compressed:
         chart_title = "Execution Timeline (compressed)"
         x_title = "Elapsed time from the first message · idle gaps compressed"
-    height = min(2400, max(260, 90 * len(y_labels) + 110))
+    height = max(260, 90 * len(y_labels) + 110)
+    title_layout, legend = _stacked_header(height, {})
     _apply_chart_layout(
         fig,
         chart_title,
         xaxis=x_title,
         height=height,
         barmode="overlay",
-        legend=dict(orientation="h", y=1.06, x=0.5, xanchor="center"),
+        margin=dict(l=60, r=20, t=110, b=40),
+        legend=legend,
     )
     fig.update_layout(
+        title=title_layout,
         yaxis=dict(categoryorder="array", categoryarray=y_labels, automargin=True),
     )
     if axis.compressed:

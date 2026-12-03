@@ -118,12 +118,18 @@ class SingleLoadPathTests(unittest.TestCase):
         self.assertEqual(len(inspect_fns), 1)
         self.assertEqual(list(inspect_fns[0].targets), [(file_id, "change")])
 
-    def test_the_export_writer_is_registered_once(self):
+    def test_the_export_writer_is_registered_for_load_and_judge(self):
         app, _ = _app()
         exports = [bf for bf in _fns(app) if bf.fn is upload.prepare_html_export]
         entries = _load_entry_ids(app)
-        self.assertEqual({bf.trigger_after for bf in exports}, entries)
-        self.assertEqual(len(exports), len(entries), "each load prepares one HTML report")
+        load_exports = [bf for bf in exports if bf.trigger_after in entries]
+        self.assertEqual({bf.trigger_after for bf in load_exports}, entries)
+        self.assertEqual(len(load_exports), len(entries), "each load prepares one HTML report")
+        self.assertEqual(
+            len(exports),
+            len(entries) + 1,
+            "Suggest fixes refreshes the HTML export after each load has armed it",
+        )
 
     def test_the_load_resets_are_registered_once_each(self):
         app, cfg = _app()
