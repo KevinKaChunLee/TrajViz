@@ -103,6 +103,7 @@ class AgentSwimlaneTests(unittest.TestCase):
         names = _lane_names(fig)
         self.assertEqual(names.count(USER_SWIMLANE_LABEL), 1)
         self.assertTrue(any(n.startswith("sub ") or n == "explore" for n in names))
+        self.assertFalse(any("prompt" in n for n in names))
         user_spans = []
         non_user_spans = []
         for t in fig.data:
@@ -116,7 +117,8 @@ class AgentSwimlaneTests(unittest.TestCase):
                 non_user_spans.extend(spans)
         self.assertEqual(user_spans, [(0, 0)])
         covered = {i for start, end in non_user_spans for i in range(start, end + 1)}
-        self.assertIn(2, covered)
+        # The parent task message is a zero-token handoff, not a lane.
+        self.assertNotIn(2, covered)
         self.assertIn(4, covered)
 
     def test_empty_when_no_steps(self):
