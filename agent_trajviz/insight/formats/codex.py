@@ -4,6 +4,7 @@ import ast
 import json
 import re
 import shlex
+from collections.abc import Callable
 
 from ...awe._engine.trajectory import _CODEX_EXIT_RE, _codex_result_parts
 from ..native_evidence import capture_step_fields, capture_tool_fields, field_evidence
@@ -424,7 +425,20 @@ def _codex_message_parts(payload: dict, next_event: object) -> tuple[list[dict],
 
 def _convert_codex_to_internal(events: list[dict], *, source_path: str = "",
                                child_event_lists: dict[str, dict] | None = None,
-                               child_warnings: list[str] | None = None) -> dict:
+                               child_warnings: list[str] | None = None,
+                               normalize_member: Callable[[list[dict], str], dict] | None = None) -> dict:
+    """Convert members and assemble the currently discovered Codex family."""
+    normalize = normalize_member or _convert_codex_member
+    result = normalize(events, source_path)
+    if child_warnings:
+        result["_load_warnings"] = [*child_warnings, *result["_load_warnings"]]
+    if child_event_lists:
+        _merge_codex_children(result, child_event_lists, result["info"]["id"], normalize)
+    return result
+
+
+def _convert_codex_member(events: list[dict], source_path: str = "", *, resume: dict | None = None,
+                          seal: Callable[[dict, list[dict], int], None] | None = None) -> dict:
     """Convert Codex CLI JSONL events into the TrajViz internal format.
 
     Codex emits newline-delimited JSON with event types:
@@ -468,6 +482,20 @@ def _convert_codex_to_internal(events: list[dict], *, source_path: str = "",
     previous_cumulative_source: dict | None = None
     previous_cumulative_ref: dict | None = None
     previous_usage_snapshot: tuple | None = None
+    start = 0
+    changed_from = 0
+    if resume is not None and resume["seed"] == [model, declared_window] and resume["count"] <= len(events):
+        # Only an already verified, completed prefix can supply this state.
+        # Its stored messages precede the reversible EOF timing projections.
+        start = resume["count"]
+        messages = resume["messages"]
+        changed_from = len(messages)
+        current_model = resume["current_model"]
+        previous_cumulative_usage = resume["cumulative_usage"]
+        previous_cumulative_source = resume["cumulative_source"]
+        previous_cumulative_ref = resume["cumulative_ref"]
+        snapshot = resume["usage_snapshot"]
+        previous_usage_snapshot = tuple(None if item is None else tuple(item) for item in snapshot) if snapshot is not None else None
 
     usage_fields = (
         "total_tokens", "input_tokens", "output_tokens",
@@ -515,7 +543,8 @@ def _convert_codex_to_internal(events: list[dict], *, source_path: str = "",
         current_text_refs = []
         current_raw_index = None
 
-    for raw_index, event in enumerate(events):
+    for raw_index in range(start, len(events)):
+        event = events[raw_index]
         if not isinstance(event, dict):
             continue
         etype = event.get("type")
@@ -806,11 +835,12 @@ def _convert_codex_to_internal(events: list[dict], *, source_path: str = "",
                 # without it that message would run on to the next turn's start
                 # and book the idle time between turns as its inference. A stamp
                 # earlier than the message itself is no end at all.
-                for prior in reversed(messages):
-                    prior_info = prior.get("info") or {}
+                for prior_index in range(len(messages) - 1, -1, -1):
+                    prior_info = messages[prior_index].get("info") or {}
                     if prior_info.get("role") == "user":
                         break
                     if prior_info.get("role") == "assistant":
+                        changed_from = min(changed_from, prior_index)
                         prior_info.setdefault("finish", "stop")
                         turn_time = prior_info["time"]
                         created = turn_time.get("created")
@@ -822,6 +852,16 @@ def _convert_codex_to_internal(events: list[dict], *, source_path: str = "",
                                 reason="Elapsed response-to-turn-completion timestamps are not a separately recorded model runtime.",
                             )
                         break
+
+    if seal is not None and model and declared_window is not None and not pending_tool_calls and not current_parts:
+        last = events[-1] if events else {}
+        payload = last.get("payload") if isinstance(last, dict) and last.get("type") == "event_msg" else None
+        if isinstance(payload, dict) and payload.get("type") == "task_complete":
+            seal({"seed": [model, declared_window], "count": len(events),
+                  "current_model": current_model, "cumulative_usage": previous_cumulative_usage,
+                  "cumulative_source": previous_cumulative_source, "cumulative_ref": previous_cumulative_ref,
+                  "usage_snapshot": ([None if item is None else list(item) for item in previous_usage_snapshot]
+                                     if previous_usage_snapshot is not None else None)}, messages, changed_from)
 
     # Drain tool calls that never received a function_call_output (session
     # interrupted/truncated mid-command) so the final — often most diagnostic —
@@ -918,14 +958,13 @@ def _convert_codex_to_internal(events: list[dict], *, source_path: str = "",
         "token_usage": {"total_tokens": total_tokens},
         "stats": {},
         "_codex_format": True,
-        "_load_warnings": list(child_warnings or []) + history_warnings,
+        "_load_warnings": history_warnings,
     }
-    if child_event_lists:
-        _merge_codex_children(result, child_event_lists, owner_id)
     return result
 
 
-def _merge_codex_children(result: dict, children: dict[str, dict], root_id: str) -> None:
+def _merge_codex_children(result: dict, children: dict[str, dict], root_id: str,
+                          normalize_member: Callable[[list[dict], str], dict]) -> None:
     """Merge verified child operations once; keep each owning session distinct."""
     messages = result["messages"]
     agents = []
@@ -933,7 +972,7 @@ def _merge_codex_children(result: dict, children: dict[str, dict], root_id: str)
         message["info"].get("sourcePath", "") for message in messages
     ), "")}]
     for identity, info in sorted(children.items()):
-        child = _convert_codex_to_internal(info["events"], source_path=info.get("source_path", ""))
+        child = normalize_member(info["events"], info.get("source_path", ""))
         result["_load_warnings"].extend(child.get("_load_warnings", []))
         meta = session_meta(info["events"])
         parent = info.get("parent_thread_id") or parent_thread_id(meta)

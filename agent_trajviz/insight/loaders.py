@@ -12,7 +12,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from .._fileio import open_source
+from .._fileio import open_source, source_read_scope
 
 from .import_report import builtin_adapter, manifest_member, portable_name, record_count, stamp_file_import
 
@@ -134,15 +134,22 @@ FORMAT_DROPDOWN_CHOICES: list[tuple[str, str]] = [
 
 def _convert_codex_events(payload: list, *, source_path: str | None = None) -> dict:
     from .formats.codex_files import CodexSessionFiles, discover_codex_children
+    from .live_codex_append import _LiveCodexAppendReadScope
+    from .live_codex_members import _LiveFamilyReadScope
 
     bundle = discover_codex_children(payload, source_path) if source_path else CodexSessionFiles(payload)
+    children = [child["source_path"] for child in bundle.children.values()
+                if isinstance(child, dict) and child.get("source_path")]
+    scope = source_read_scope()
+    normalize = (scope.codex_normalizer(source_path, children)
+                 if source_path and isinstance(scope, (_LiveFamilyReadScope, _LiveCodexAppendReadScope)) else None)
     result = _convert_codex_to_internal(
         payload, source_path=source_path or "", child_event_lists=bundle.children, child_warnings=bundle.warnings,
+        normalize_member=normalize,
     )
     result["_codex_child_hashes"] = bundle.child_hashes
     result["_import_members"] = bundle.members
-    result["_input_files"] = [source_path, *(child["source_path"] for child in bundle.children.values()
-                                            if isinstance(child, dict) and child.get("source_path"))]
+    result["_input_files"] = [source_path, *children]
     return result
 
 
@@ -633,6 +640,9 @@ def load_trajectory(file_path: str, format_hint: str | None = None) -> dict:
     except RecursionError:
         return {"_error": "This file nests JSON too deeply to be read safely."}
     except Exception as exc:  # noqa: BLE001 — the contract is "never raise"
+        scope = source_read_scope()
+        if scope is not None and not scope.log_load_errors:
+            return {"_error": "Could not read the selected trajectory."}
         logger.exception("could not load %s", file_path)
         detail = f"{type(exc).__name__}: {exc}"
         return {"_error": f"Could not read this file as a trajectory ({detail[:200]})."}
@@ -685,8 +695,13 @@ def _load_trajectory_unguarded(file_path: str, format_hint: str | None = None) -
         return _load_zip_trajectory(file_path, format_hint, source_sha, data)
 
     from .formats.dsh_native import looks_like_native_dsh_source, native_events
+    from .live_codex_append import _LiveCodexAppendReadScope
 
-    if looks_like_native_dsh_source(file_path, data):
+    scope = source_read_scope()
+    decoded = scope.decoded_payload(file_path) if isinstance(scope, _LiveCodexAppendReadScope) else None
+    if decoded is not None:
+        payload, parse_error = decoded, None
+    elif looks_like_native_dsh_source(file_path, data):
         payload, parse_error = native_events(data, file_path), None
     else:
         try:

@@ -7,6 +7,8 @@ change the public API (the names exported from `agent_trajviz`).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
 ### Added
 
 - Record and replay attributed revisions for task groups and intent segments.
@@ -25,6 +27,21 @@ change the public API (the names exported from `agent_trajviz`).
 
 - Page through recorded source members and prepare complete Raw Data downloads
   on demand. Large JSON previews stay bounded.
+
+- Opt in to dashboard refresh for the native JSONL file selected at launch.
+  Replacement confirmation remains explicit.
+
+- Include adjacent Claude Code and Codex subagent logs in local live inspection
+  with `--live-family`.
+
+- Reuse bounded normalization checkpoints for unchanged members of live Codex
+  session families.
+
+- Read a compact JSON status from an explicitly selected local recording with
+  `--live-status`, including optional Claude Code or Codex subagent logs.
+
+- Resume native Codex conversion after a completed turn when a single selected
+  rollout has a verified append.
 
 - Include explicitly selected artifact previews in offline analysis bundles
   with recorded reference links, metadata-free PNGs, and masked text previews.
@@ -156,7 +173,16 @@ change the public API (the names exported from `agent_trajviz`).
   example's comparison read it to show unrecorded usage as unavailable and
   partial or missing usage as a lower bound.
 
+- Reuse the current Workflow filter and step lookups while paging or playing
+  a loaded session.
+
 ### Fixed
+
+- Show Cursor's reported turn usage separately from estimated step tokens in
+  the dashboard, Summary JSON, and offline HTML reports.
+
+- Keep keyboard focus on visible dashboard controls and wrap token details
+  at narrow widths.
 
 - Preserve context occupancy when its fresh-input and cache-read split was
   unavailable. Keep unattributed content separate from known sources.
@@ -169,11 +195,6 @@ change the public API (the names exported from `agent_trajviz`).
 
 - Preserve native Codex session families inside bounded ZIP uploads without
   discovering sibling files outside the archive.
-
-### Changed
-
-- Reuse the current Workflow filter and step lookups while paging or playing
-  a loaded session.
 
 ## [0.7.2] - 2026-11-30
 
@@ -721,7 +742,8 @@ First release as the `agent-trajviz` package.
   passwords, authorization headers and generated-looking values of
   secret-named assignments become `[REDACTED]`.
 
-[Unreleased]: https://github.com/rshu/TrajViz/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/rshu/TrajViz/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/rshu/TrajViz/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/rshu/TrajViz/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/rshu/TrajViz/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/rshu/TrajViz/compare/v0.6.0...v0.7.0
