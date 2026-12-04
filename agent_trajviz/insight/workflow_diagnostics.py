@@ -1,13 +1,15 @@
 """Source-linked structural observations, without intent or causal verdicts."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import json
 from typing import TYPE_CHECKING, Any
 
 from .._json_contracts import SnapshotDigest, copy_json
 from ..awe._engine.trajectory import _codex_result_parts
-from ..tool_vocab import WRITE_TOOL_NAMES
+from ..review_extract import _owners, _restricted
+from ..tool_vocab import WRITE_PATH_KEYS, WRITE_TOOL_NAMES
 from .execution_capture import matching_codex_result_fields
 from .execution_evidence import _reference, _refs
 from .native_evidence import get_field_evidence, is_copied_context, is_deterministic_step
@@ -16,6 +18,7 @@ from .tasks import build_task_usage_ledger
 
 if TYPE_CHECKING:
     from ..api import Trajectory
+    from .workflow_finding_reviews import WorkflowFindingReviews
 
 MAX_STEPS = 100_000
 MAX_TOOLS = 200_000
@@ -27,6 +30,10 @@ _OPERATIONS = 20
 _KNOWN = {"observed", "derived"}
 _READ = {"read", "read_file", "get_file", "view_file", "grep", "glob", "search", "search_files", "find_files"}
 _SEARCH = {"grep", "glob", "search", "search_files", "find_files"}
+_FILE_READ = _READ - _SEARCH
+_WITHHELD_READ_TEXT = {"<redacted>", "[redacted]", "[redacted private key]", "<hidden>", "[hidden]",
+                       "<truncated>", "[truncated]", "[output truncated]"}
+_WITHHELD_READ_TYPES = {"redacted_text", "redacted_thinking", "encrypted_content", "directory"}
 _WRITE = {name.lower() for name in WRITE_TOOL_NAMES} | {"apply_patch"}
 _PLAN = {"todowrite", "todo_write", "todoupdate", "taskcreate", "taskupdate", "tasklist", "enterplanmode", "update_plan"}
 _FAIL = {"error", "failed", "failure", "cancelled", "canceled", "timeout", "timed_out"}
@@ -63,7 +70,7 @@ def _context(step, position, format_id):
     sid = step.get("session_id") or "main"
     thread = step.get("thread_id")
     parent = step.get("parent_session_id")
-    if not thread and (step.get("is_sub_agent") or "parent_agent_id" in step or parent and parent != sid):
+    if not thread and (step.get("is_sub_agent") or step.get("parent_agent_id") or parent and parent != sid):
         thread = step.get("agent") or f"unknown-child:{position}"
     return "context:" + _digest([sid, thread or "main", trace if isinstance(trace, str) and trace else None])
 
@@ -156,6 +163,44 @@ def _signature(call, step):
         return None
 
 
+def _read_value_available(value):
+    """Check bounded result content for explicit omission or non-file markers."""
+    if isinstance(value, str):
+        return (value.strip().casefold() not in _WITHHELD_READ_TEXT
+                and not (value.startswith("<path>") and "\n<type>directory</type>" in value[:4096]))
+    if isinstance(value, list):
+        return all(_read_value_available(item) for item in value)
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if (any(_restricted(owner) for owner in _owners(value))
+                or isinstance(kind, str) and kind.casefold() in _WITHHELD_READ_TYPES
+                or value.get("error") or value.get("isError") or value.get("truncated") is True):
+            return False
+        return all(_read_value_available(item) for item in value.values())
+    return True
+
+
+def _read_result_digest(call, step):
+    name = str(call.get("tool_name") or "").rsplit(".", 1)[-1].lower()
+    inputs = call.get("input")
+    if (name not in _FILE_READ or not isinstance(inputs, dict)
+            or any(_restricted(owner) for source in (step, call) for owner in _owners(source))):
+        return None
+    paths = {value for key in WRITE_PATH_KEYS if isinstance(value := inputs.get(key), str) and value.strip()}
+    if len(paths) != 1:
+        return None
+    value = call.get("output")
+    if not isinstance(value, (str, dict, list)) or not value:
+        return None
+    if isinstance(value, str) and (len(value) > MAX_INPUT_BYTES or not value.strip()):
+        return None
+    try:
+        result = copy_json(value, name="workflow read result", max_depth=16, max_nodes=4096, max_bytes=MAX_INPUT_BYTES)
+        return _digest(result) if _read_value_available(result) else None
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
 def _preview(call):
     inputs = call.get("input")
     if isinstance(inputs, dict):
@@ -174,7 +219,7 @@ def _append_refs(target, refs, *, omitted=0):
     target["source_refs_truncated"] = target["source_ref_count"] - len(target["source_refs"])
 
 
-def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
+def _build_workflow_diagnostics_index(run: Trajectory, *, label_positions: range = range(0)) -> dict[str, Any]:
     """Build one bounded index for paged diagnostics and exact finding lookups."""
     snapshot = _snapshot(run)
     context = evidence_context(run)
@@ -191,6 +236,7 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
         "classified_steps": 0, "unknown_steps": 0, "repeat_candidates": 0, "signature_limited_calls": 0,
         "unindexed_steps": max(0, len(run.steps) - MAX_STEPS), "unindexed_tool_calls": 0}
     segments, current_segments, segment_count = [], {}, 0
+    label_phases = {}
     buckets, findings, indexed_tools = {}, [], 0
 
     def finish(key):
@@ -206,6 +252,10 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
         scope = cid, task_id
         if not eligible(step):
             current_segments.pop(cid, None)
+            if position in label_positions:
+                reason = "copied_context" if copied(step) else "deterministic_step" if deterministic(step) else "non_assistant_step"
+                label_phases[position] = {"phase": None, "status": "not_applicable", "reason": reason,
+                                          "operation_count": 0, "source_refs": [_reference(context, position)]}
             continue
         calls = step.get("tool_calls") or []
         categories, phase_refs, phase_ref_count, processed = set(), [], 0, 0
@@ -236,9 +286,16 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
                 continue
             outcome = _outcome(call) if known["tool_outcomes"] else "unknown"
             empty = _empty_output(call.get("output"), run.format) if known["tool_outputs"] else None
+            read_result = _read_result_digest(call, step) if (
+                task_id is not None and outcome == "succeeded" and known["tool_outputs"]
+                and facts["tool_inputs"]["status"] == facts["tool_outputs"]["status"] == "observed"
+            ) else None
             for signal, matches in (("repeated_empty_search", search and outcome == "succeeded" and empty is True),
-                                    ("repeated_failed_invocation", outcome == "failed")):
-                key = scope, signal, signature
+                                    ("repeated_failed_invocation", outcome == "failed"),
+                                    ("repeated_matching_read", read_result is not None)):
+                matching_read = signal == "repeated_matching_read"
+                use_output = signal != "repeated_failed_invocation"
+                key = (scope, signal, signature, read_result) if matching_read else (scope, signal, signature)
                 if (signal == "repeated_empty_search" and search and empty is False and outcome == "succeeded"
                         or signal == "repeated_failed_invocation" and outcome == "succeeded"):
                     finish(key)
@@ -254,9 +311,11 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
                         "operation_ids": [], "operation_ids_truncated": 0, "operation_count": 0,
                         "preview": _preview(call), "input_sha256": signature,
                         "evidence": {"inputs": facts["tool_inputs"]["status"], "outputs": facts["tool_outputs"]["status"]
-                            if signal == "repeated_empty_search" else "not_used", "outcomes": facts["tool_outcomes"]["status"]},
+                            if use_output else "not_used", "outcomes": facts["tool_outcomes"]["status"]},
                         "alternatives": ["intentional_retry", "changed_external_state", "incomplete_capture", "purpose_not_recorded"],
                         "cause_status": "unknown", "review_status": "unreviewed"}
+                    if matching_read:
+                        buckets[key]["result_sha256"] = read_result
                 bucket = buckets[key]
                 # A group containing a derived field has derived provenance,
                 # even when its first member was directly recorded.
@@ -278,12 +337,18 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
                     bucket["operation_ids"].append(opid)
                 bucket["operation_ids_truncated"] = bucket["operation_count"] - len(bucket["operation_ids"])
                 result_refs = _refs(base, facts["tool_outcomes"].get("source_refs"))
-                if signal == "repeated_empty_search":
+                if use_output:
                     result_refs += _refs(base, facts["tool_outputs"].get("source_refs"))
                 unique = {json.dumps(ref, sort_keys=True): ref for ref in [*refs, *result_refs]}
                 _append_refs(bucket, list(unique.values()))
         name = "unknown" if not categories or "unknown" in categories or processed < len(calls) else next(iter(categories)) if len(categories) == 1 else "mixed"
         coverage["unknown_steps" if name == "unknown" else "classified_steps"] += 1
+        if position in label_positions:
+            reason = ("tool_index_incomplete" if processed < len(calls) else "no_recorded_tools" if not calls
+                      else "unknown_tool_structure") if name == "unknown" else None
+            label_phases[position] = {"phase": None if reason else name, "status": "unknown" if reason else "derived",
+                                      "reason": reason, "operation_count": processed,
+                                      "source_refs": phase_refs or [_reference(context, position)]}
         segment = current_segments.get(cid)
         if segment is None or segment["name"] != name or segment["task_id"] != task_id:
             segment_count += 1
@@ -313,6 +378,7 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
             "deterministic_steps_excluded": sum(deterministic(step) and not copied(step) for step in run.steps),
             "indexed_tool_calls": indexed_tools, "index_complete": not coverage["unindexed_steps"] and not coverage["unindexed_tool_calls"] and not omitted,
             "capture_complete": None, "findings_truncated": omitted},
+        **({"_label_phases": label_phases} if label_positions else {}),
         "coverage": coverage, "phases": {"basis": "recorded_tool_structure_v1", "total_segments": segment_count,
             "returned_segments": len(segments), "truncated_segments": segment_count - len(segments), "segments": segments},
         "rows": findings,
@@ -324,13 +390,36 @@ def _build_workflow_diagnostics_index(run: Trajectory) -> dict[str, Any]:
             "This inspection executes no commands and validates no recommendation or official outcome."]}
 
 
-def build_workflow_diagnostics(run: Trajectory, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+def build_workflow_diagnostics(
+    run: Trajectory, *, offset: int = 0, limit: int = 100,
+    reviews: WorkflowFindingReviews | Mapping[str, Any] | None = None,
+    labels: Mapping[str, Any] | None = None, label_offset: int = 0, label_limit: int = 20,
+) -> dict[str, Any]:
     """Describe recorded phases and repeated operations without causal claims."""
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 200:
         raise WorkflowDiagnosticsError("invalid_window")
-    report = _build_workflow_diagnostics_index(run)
+    if type(label_offset) is not int or label_offset < 0 or type(label_limit) is not int or not 1 <= label_limit <= 200:
+        raise WorkflowDiagnosticsError("invalid_label_window")
+    total = min(len(run.steps), MAX_STEPS)
+    positions = range(label_offset, min(total, label_offset + label_limit)) if labels is not None else range(0)
+    report = _build_workflow_diagnostics_index(run, label_positions=positions)
+    if labels is not None:
+        from .workflow_label_reconciliation import build_workflow_label_comparison
+
+        report["label_comparison"] = build_workflow_label_comparison(
+            run, labels, report.pop("_label_phases", {}), offset=label_offset, limit=label_limit, total=total,
+        )
     findings = report["rows"]
     page = findings[offset:offset + limit]
+    if reviews is not None:
+        from .workflow_finding_reviews import _matched_reviews
+
+        decisions = _matched_reviews(report, reviews)
+        page = [
+            {**row, "review_status": decisions[row["id"]]["decision"], "review": decisions[row["id"]]}
+            if row["id"] in decisions else row
+            for row in page
+        ]
     next_offset = offset + len(page) if offset + len(page) < len(findings) else None
     return {**report, "rows": page, "window": {
         "offset": offset, "limit": limit, "returned": len(page), "total": len(findings),

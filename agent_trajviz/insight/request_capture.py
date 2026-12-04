@@ -6,7 +6,7 @@ and are never filled from a transcript. All data and references remain inert.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 import hashlib
 from importlib.resources import files
@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from ..api import Trajectory
 
 PROFILE = "trajviz_client_json_v1"
+OPENAI_RESPONSES = "openai_responses_json_v1"
+ANTHROPIC_MESSAGES = "anthropic_messages_json_v1"
+PROVIDER_PROFILES = (OPENAI_RESPONSES, ANTHROPIC_MESSAGES)
 CAPTURE_TYPE = "trajviz-client-json-capture"
 MAX_BYTES = 8 * 1024 * 1024
 MAX_NODES = 500_000
@@ -33,7 +36,7 @@ MAX_REQUESTS = 10_000
 MAX_STEPS = 100_000
 BODY_FIELDS = ("system", "tools", "messages", "parameters")
 _OPTIONAL = {"previous_request_id", "session_id", "agent_id", "branch_id", "model", "provider",
-             "timestamp_ms", "response", "redacted_fields"}
+             "timestamp_ms", "response", "redacted_fields", "source_bindings"}
 #: Endings of transport and authentication field names, compared without case,
 #: surrounding whitespace, "_" or "-": openai_api_key, x-goog-api-key,
 #: aws_secret_access_key, Proxy-Authorization and extra_headers all end in one.
@@ -195,11 +198,15 @@ def request_capture_snapshot_sha256(run: Trajectory) -> str:
     The independent version namespace keeps this pin stable if another capture
     format evolves. Explicit attachments do not enter the canonical step hash.
     """
+    return _snapshot_sha256(run, run.steps)
+
+
+def _snapshot_sha256(run: Trajectory, steps: Iterable[Mapping[str, Any]]) -> str:
     if len(run.steps) > MAX_STEPS:
         raise RequestCaptureError("snapshot_limit")
     digest = SnapshotDigest(max_bytes=268_435_456, max_nodes=8_000_000, error_type=RequestCaptureError)
     digest.add(["trajviz_request_capture_snapshot_v1", run.format, run.sha256, run.tokens_estimated, len(run.steps)])
-    for step in run.steps:
+    for step in steps:
         _check(isinstance(step, Mapping), "invalid_snapshot")
         digest.add({key: value for key, value in step.items() if key != "source_path"})
     return digest.hash.hexdigest()
@@ -212,6 +219,7 @@ class RequestCapture:
     document: Mapping[str, Any] = field(repr=False)
     expected_snapshot_sha256: str
     steps: InitVar[Sequence[Mapping[str, Any]]]
+    record_http_exchanges: InitVar[bool] = False
     sha256: str = field(init=False)
     step_count: int = field(init=False)
     requests: tuple[Mapping[str, Any], ...] = field(init=False, repr=False)
@@ -220,10 +228,11 @@ class RequestCapture:
     #: Per request, a canonical JSON digest of each recorded body field.
     field_digests: Mapping[str, Mapping[str, str]] = field(init=False, repr=False)
     lineage_ids: Mapping[str, str] = field(init=False, repr=False)
+    source_bindings: Mapping[str, tuple[Mapping[str, Any], ...]] = field(init=False, repr=False)
 
-    def __post_init__(self, steps: Sequence[Mapping[str, Any]]) -> None:
+    def __post_init__(self, steps: Sequence[Mapping[str, Any]], record_http_exchanges: bool) -> None:
         try:
-            _initialize(self, steps)
+            _initialize(self, steps, record_http_exchanges=record_http_exchanges)
         except RequestCaptureError:
             raise
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
@@ -241,27 +250,30 @@ class RequestCapture:
         return cast("dict[str, Any]", _plain(self.document))
 
 
-def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]]) -> None:
-    _check(_sha(capture.expected_snapshot_sha256), "invalid_snapshot_pin")
-    _check(isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)) and 1 <= len(steps) <= MAX_STEPS)
-    _check(isinstance(capture.document, Mapping))
+def _copy_capture_document(document: Mapping[str, Any]) -> Any:
     try:
-        document = copy_json(capture.document, name="request capture", max_depth=MAX_DEPTH,
-                             max_nodes=MAX_NODES, max_bytes=MAX_BYTES)
+        return copy_json(document, name="request capture", max_depth=MAX_DEPTH,
+                         max_nodes=MAX_NODES, max_bytes=MAX_BYTES)
     except ValueError as exc:
-        # copy_json reports an exhausted byte, item or depth budget as "<name>
-        # exceeds ..."; cycles, nonfinite numbers and non-JSON values stay
-        # invalid captures.
+        # Treat exhausted JSON limits consistently before and after normalization.
         if str(exc).startswith("request capture exceeds "):
             raise RequestCaptureError("size_limit") from None
         raise
+
+
+def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]], *, record_http_exchanges: bool) -> None:
+    _check(_sha(capture.expected_snapshot_sha256), "invalid_snapshot_pin")
+    _check(isinstance(steps, Sequence) and not isinstance(steps, (str, bytes)) and 1 <= len(steps) <= MAX_STEPS)
+    _check(isinstance(capture.document, Mapping))
+    document = _copy_capture_document(capture.document)
     _validate_unicode(document)
     _check(isinstance(document, dict) and set(document) == {
         "type", "schema_version", "profile", "capture_id", "source", "requests",
     })
     _check(document["type"] == CAPTURE_TYPE)
     _check(type(document["schema_version"]) is int and document["schema_version"] == 1
-           and document["profile"] == PROFILE, "unsupported_request_capture_profile")
+           and document["profile"] in (PROFILE, *PROVIDER_PROFILES), "unsupported_request_capture_profile")
+    _check(not record_http_exchanges or document["profile"] in PROVIDER_PROFILES, "unsupported_request_capture_profile")
     _check(_identifier(document["capture_id"]))
     source = document["source"]
     _check(isinstance(source, dict) and set(source) == {"snapshot_sha256", "step_count"})
@@ -271,6 +283,15 @@ def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]]) -> 
     rows = document["requests"]
     _check(isinstance(rows, list) and len(rows) >= 1)
     _check(len(rows) <= MAX_REQUESTS, "size_limit")
+    if document["profile"] != PROFILE:
+        from .request_capture_providers import normalize_provider_pairs
+
+        rows = normalize_provider_pairs(rows, document["profile"], record_http_exchanges=record_http_exchanges)
+        document.update(profile=PROFILE, requests=rows)
+        # The import transformation adds wrappers and canonical field names.
+        # Enforce the same limits on that result before it can be exported.
+        document = _copy_capture_document(document)
+        rows = document["requests"]
     first_context: dict[tuple[Any, ...], int] = {}
     contexts: dict[int, tuple[Any, ...]] = {}
     for position, step in enumerate(steps):
@@ -283,6 +304,12 @@ def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]]) -> 
     availability: dict[str, dict[str, str]] = {}
     field_digests: dict[str, dict[str, str]] = {}
     lineage_ids: dict[str, str] = {}
+    source_bindings: dict[str, list[dict]] = {}
+    binding_validator = None
+    if any(isinstance(row, dict) and "source_bindings" in row for row in rows):
+        from .request_source import SourceBindingValidator
+
+        binding_validator = SourceBindingValidator(steps, contexts, capture.expected_snapshot_sha256, document["capture_id"])
     for row in rows:
         _check(isinstance(row, dict) and {"request_id", "canonical_position", "body"} <= set(row)
                and not (set(row) - {"request_id", "canonical_position", "body"} - _OPTIONAL))
@@ -320,8 +347,8 @@ def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]]) -> 
                 _check(params["model"] == row["model"], "conflicting_request_model")
         if "response" in row:
             response = row["response"]
-            _check(isinstance(response, dict) and not (set(response) - {"response_id", "status_code", "finish_reason"}))
-            for name in ("response_id", "finish_reason"):
+            _check(isinstance(response, dict) and not (set(response) - {"response_id", "status_code", "status", "finish_reason"}))
+            for name in ("response_id", "status", "finish_reason"):
                 if name in response:
                     _check(_identifier(response[name]))
             if "status_code" in response:
@@ -332,6 +359,10 @@ def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]]) -> 
             _check(previous_id in seen, "unresolved_request_predecessor")
             _check(identities[previous_id] == identity, "cross_lineage_request_predecessor")
             _check(seen[previous_id]["canonical_position"] <= position, "future_request_predecessor")
+        if binding_validator is not None:
+            matched = binding_validator.validate(row, position)
+            if matched:
+                source_bindings[request_id] = matched
         seen[request_id], identities[request_id] = row, identity
         availability[request_id] = {name: "recorded" if name in body else "redacted" if name in redacted else "unavailable"
                                     for name in BODY_FIELDS}
@@ -349,12 +380,47 @@ def _initialize(capture: RequestCapture, steps: Sequence[Mapping[str, Any]]) -> 
     object.__setattr__(capture, "availability", _freeze(availability))
     object.__setattr__(capture, "field_digests", _freeze(field_digests))
     object.__setattr__(capture, "lineage_ids", MappingProxyType(lineage_ids))
+    object.__setattr__(capture, "source_bindings", _freeze(source_bindings))
 
 
 def decode_request_capture(value: Mapping[str, Any], *, expected_snapshot_sha256: str,
                            steps: Sequence[Mapping[str, Any]]) -> RequestCapture:
     """Validate a copied saved document against exact canonical response rows."""
     return RequestCapture(value, expected_snapshot_sha256, steps)
+
+
+def bind_request_capture(run: Trajectory, value: Mapping[str, Any]) -> RequestCapture:
+    """Bind a saved capture and update a verified older OpenCode snapshot pin."""
+    current_pin = request_capture_snapshot_sha256(run)
+    steps = _plain(run.steps)
+    try:
+        return decode_request_capture(value, expected_snapshot_sha256=current_pin, steps=steps)
+    except RequestCaptureError as error:
+        if (error.code != "capture_snapshot_mismatch" or run.format != "opencode"
+                or not _sha(run.sha256) or value.get("profile") != PROFILE):
+            raise
+        from .request_capture_compat import LegacyRequestCoordinatesError, project_pre_coordinate_steps
+
+        try:
+            old_pin = _snapshot_sha256(run, project_pre_coordinate_steps(run))
+        except LegacyRequestCoordinatesError:
+            raise error from None
+        if old_pin == current_pin or value["source"]["snapshot_sha256"] != old_pin:
+            raise
+    capture = decode_request_capture(value, expected_snapshot_sha256=old_pin, steps=steps).to_dict()
+    capture["source"]["snapshot_sha256"] = current_pin
+    return decode_request_capture(capture, expected_snapshot_sha256=current_pin, steps=steps)
+
+
+def record_provider_exchanges(exchanges: Sequence[Mapping[str, Any]], *, profile: str, capture_id: str,
+                              expected_snapshot_sha256: str, steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    _check(isinstance(exchanges, Sequence) and not isinstance(exchanges, (str, bytes, bytearray))
+           and 1 <= len(exchanges) <= MAX_REQUESTS)
+    return RequestCapture({
+        "type": CAPTURE_TYPE, "schema_version": 1, "profile": profile, "capture_id": capture_id,
+        "source": {"snapshot_sha256": expected_snapshot_sha256, "step_count": len(steps)},
+        "requests": list(exchanges),
+    }, expected_snapshot_sha256, steps, record_http_exchanges=True).to_dict()
 
 
 def read_request_capture_file(source: str | PathLike[str]) -> Mapping[str, Any]:
@@ -375,7 +441,13 @@ def read_request_capture_file(source: str | PathLike[str]) -> Mapping[str, Any]:
     return cast("dict[str, Any]", value)
 
 
-def request_capture_schema() -> dict[str, Any]:
-    """Read only the installed input schema, never a recorded source reference."""
-    return cast("dict[str, Any]", json.loads(files("agent_trajviz").joinpath(
-        "schemas", "capture", "request_capture.schema.json").read_text(encoding="utf-8")))
+def request_capture_schema(*, profile: str = PROFILE) -> dict[str, Any]:
+    """Read the installed input schema for canonical JSON or a saved provider profile."""
+    if profile not in (PROFILE, *PROVIDER_PROFILES):
+        raise RequestCaptureError("unsupported_request_capture_profile")
+    root = files("agent_trajviz").joinpath("schemas", "capture")
+    name = "request_capture.schema.json" if profile == PROFILE else "request_capture_provider.schema.json"
+    schema = json.loads(root.joinpath(name).read_text(encoding="utf-8"))
+    if profile != PROFILE:
+        schema["properties"]["profile"] = {"const": profile}
+    return cast("dict[str, Any]", schema)

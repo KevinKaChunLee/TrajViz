@@ -9,6 +9,20 @@ change the public API (the names exported from `agent_trajviz`).
 
 ### Added
 
+- Record and replay attributed revisions for task groups and intent segments.
+
+- Review imported step labels at exact Workflow positions, with revision
+  history, original and reviewed charts, and offline JSON replay.
+
+- Record explicitly selected, completed provider exchanges as a validated
+  request capture bound to an exact trajectory.
+
+- Show qualified foreground OpenCode subagent follow-up receipts separately
+  from the original launch and child-session usage.
+
+- Inspect recorded file versions, hunk ranges, moves, and Git observations
+  with links to Workflow steps and task requests.
+
 - Page through recorded source members and prepare complete Raw Data downloads
   on demand. Large JSON previews stay bounded.
 

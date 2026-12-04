@@ -108,6 +108,13 @@ Opening an entry verifies its recorded revision. Registration without
 `--index-text` stores metadata only; forgetting an entry keeps its source files.
 The panel is available on local launches. Scripts can use
 `agent_trajviz.library.SessionLibrary` and its standalone JSON schemas.
+
+Use `agent-trajviz-library --db catalog.sqlite prune --before 2026-01-01T00:00:00Z`
+to preview removal of older index entries and their searchable text. Repeat on
+the same catalog file with `--apply PLAN` using the returned token. A copied or
+replaced catalog requires a new preview. The cutoff uses indexing time, and a
+later refresh can reindex the original recordings.
+
 In **Session library → Matched trials**, choose a pinned group and two variants.
 Compare recorded user text by request order and inspect changes in recorded
 edit and verification counts. The measured page shows how the median changes
@@ -126,7 +133,9 @@ metric and reports when too few distinct tasks contribute.
 
 **Raw Data** shows a bounded JSON preview. Select **Prepare complete
 trajectory JSON** to enable the download of every normalized step and retained
-source field.
+source field. **Masked replay** prepares a separate JSON file you can reopen
+in TrajViz. It keeps steps and recorded usage, rebases workflow time, and
+masks selected content. Review the replay before sharing it.
 
 Open `http://127.0.0.1:7860`, upload a `.json`, `.jsonl`, `.zstd` or `.zip` file,
 and select **Load Trajectory**. Compressed DeepSeek Harness logs need the
@@ -162,15 +171,26 @@ process exits, test records, and independent outcomes distinct. Use
 `run.view("repository_evidence")` for the paged JSON data.
 
 In **Overview → Diagnostics → Workflow observations**, inspect structural
-phases, repeated empty searches and repeated failed calls. Rows link back to
+phases, repeated empty searches, failed calls and file reads with matching
+recorded results. Rows link back to
 Workflow and describe recorded evidence and possible explanations. The paged
 Python view is `run.view("workflow_diagnostics")`.
+Open **Compare imported labels** after inspection to display an optional
+label sidecar beside recorded tool activity. The view distinguishes matching
+session or message IDs from position-only matches. Ambiguous or contradictory
+coordinates stay unresolved, and structural phases leave intent unknown.
 
 Open **Suggested checks** in Diagnostics for proposed observations and
 acceptance criteria. A reviewer can link a finding to a verification attempt
 recorded after it. Use
 `run.view("diagnostic_recommendations", validation_links=links)` to inspect
-proposals and associations through Python.
+proposals and associations through Python. Open **Compare recorded experiment**
+to compare the same recorded check in two runs of the same task. Use
+`tv.recommendation_experiment_receipt()` to pin the comparison for the Python view.
+
+Choose **Review a finding** under Workflow observations to confirm, dismiss,
+or request context. Reopen the downloaded JSON on the same recording or pass
+it to `run.view("workflow_diagnostics", reviews=reviews)`.
 
 In **Overview → Summary → Usage and latency**, inspect captured token subtotals
 and coverage by task, context or operation. The view keeps estimates and
@@ -208,9 +228,24 @@ history, and download or reopen the review JSON for the exact recording.
 Reviewer aliases are locally declared. Withdrawal keeps prior note revisions.
 Python can inspect a review using `run.view("review_notes", notes=document)`.
 
+In **Overview → Labels → Review step labels**, correct an imported assistant
+label at an exact Workflow position and record a reason. Switch between
+original and reviewed charts, or download the revision history as JSON to
+reopen with the same recording and original labels.
+
 In **Tasks → Review intent segments**, label exact steps within a recorded
 request. Segment usage and unreviewed usage reconcile to the original task
 totals. Save an intent review JSON to reopen the labels on the same session.
+
+Both **Review task definitions** and **Review intent segments** record a
+reviewer name and reason when you apply changes. Open **Task revision history**
+to inspect a saved revision, restore it as a new revision, or exchange the
+history as JSON for the same recording.
+
+Use **Tasks → Repository and verification → Repository lineage** to inspect
+recorded file text, hunk ranges, moves, and Git observations alongside their
+Workflow steps and task requests. Python exposes the same paged evidence
+through `run.view("repository_lineage")`.
 
 Open **Tasks → Repository and verification → Evaluator report** to inspect a
 saved SWE-bench `report.json`. A matched result links to the recorded request,
@@ -290,6 +325,23 @@ JSON with `run.with_request_capture(capture)`. Use
 `run.request_capture_snapshot_sha256` when preparing the file. Detach the capture
 with `run.with_request_capture(None)` before sharing an export without captured
 request content.
+
+The same attachment accepts saved text and client-tool body pairs from
+`openai_responses_json_v1` and `anthropic_messages_json_v1`. Use
+`tv.request_capture_schema(profile=...)` for the chosen profile. Each pair binds
+`request` and `response` JSON bodies to a `canonical_position` and client
+`request_id`. Exports retain captured request fields and response IDs in the
+canonical format. [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Messages API](https://platform.claude.com/docs/en/api/messages/create)
+
+To record exchanges from your client, call `run.record_request_exchanges()`
+with one of those profiles, a `capture_id`, and your selected exchange list.
+Each exchange supplies `canonical_position`, `request_id`, a successful HTTP
+`status_code`, and the redacted `request` and `response` bodies. Save the returned
+JSON and attach it in Prompt Evolution. Review prompt and tool text before saving.
+
+Add `source_bindings` to a saved request row to link a `/body/...` pointer to an
+earlier recorded text or tool value. TrajViz checks exact JSON equality and
+shows matching source links in Prompt Evolution with their Workflow positions.
 
 Remove credentials before saving. Attaching fails with code
 `transport_metadata_not_allowed` when `parameters`, at any depth, has a name
@@ -387,7 +439,7 @@ use `agent-trajviz-converge --help`. Every command provides `--help`.
 | Codex CLI | Persisted `rollout-*.jsonl` under `~/.codex/sessions/`, a session-family ZIP, or a collected session family |
 | Pi | Native session JSONL, single-session ZIP, or JSON progress stream; session files use the active history branch |
 | DeepSeek Harness | Native session directories, `session.jsonl`, `session.vN.jsonl[.zstd]`, or legacy session exports |
-| ATIF | ATIF-v1.0 through v1.8 JSON, including embedded subagent trajectories and saved media references |
+| ATIF | ATIF-v1.0 through v1.8 JSON and explicit family ZIPs, including embedded subagents and saved media references |
 | CodeArts | AgentKernel session exports from its `opencode.db` store |
 | CodeAgent | Session JSON exports with `session` + `child_sessions` (data-wrapped messages/parts) |
 | ICode | Chrys expanded-session JSON with nested subagent sessions |
@@ -416,6 +468,26 @@ A very large import lists every included source member, up to 5,000, and at
 most 1,000 skipped members, and counts any rows it leaves out in
 `members_omitted`. The report keeps at most 1,000 import warnings;
 `run.warnings` keeps them all.
+
+### Import an ATIF family ZIP
+
+Upload a ZIP containing the original UTF-8 ATIF JSON files and a root-level
+`atif-family.json`. List every document with its lowercase SHA-256 digest.
+
+```json
+{
+  "type": "agent-trajviz-atif-family",
+  "schema_version": 1,
+  "root": "run.json",
+  "members": {"run.json": "<sha256>", "next.json": "<sha256>"}
+}
+```
+
+In this example, `run.json` records `"continued_trajectory_ref": "next.json"`.
+Subagent file references use `trajectory_path`. Relative references resolve
+from their containing document within the ZIP. Absolute paths and URLs remain
+inert. Each file keeps its own source coordinates, and continuation links leave
+cross-file timing and task ownership unknown.
 
 ### Collect sessions and subagents
 

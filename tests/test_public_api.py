@@ -41,18 +41,26 @@ class ApiSurfaceTests(unittest.TestCase):
             "load_pricing_input", "load_pricing_terms", "pricing_schemas", "pricing_terms_schema",
             "wait_capture_schema", "RequestCaptureError", "request_capture_schema",
             "TaskDefinitionsError", "task_definitions_schema",
+            "RecommendationExperimentError", "recommendation_experiment_receipt",
             "RecommendationValidationError", "recommendation_validation_links_schema",
             "ReviewNotes", "ReviewNotesError", "create_review_notes", "read_review_notes_file",
             "review_notes_schema", "revise_review_note", "validate_review_notes",
             "AnalysisBundle", "BundleError", "BundlePlan", "analysis_bundle_manifest_schema",
             "prepare_analysis_bundle", "read_analysis_bundle",
             "ReviewExtract", "ReviewExtractError", "prepare_review_extract", "review_extract_fields",
-            "review_extract_schema",
+            "review_extract_schema", "MaskedReplay", "MaskedReplayError", "prepare_masked_replay",
             "TaskIntents", "TaskIntentsError", "build_task_intent_review", "create_task_intents", "read_task_intents",
             "remove_task_intent_segment", "save_task_intent_segment", "task_intents_schema", "validate_task_intents",
+            "TaskReviewHistory", "TaskReviewHistoryError", "TaskReviewKind", "append_task_review_revision",
+            "create_task_review_history", "read_task_review_history", "replay_task_review_revision",
+            "restore_task_review_revision", "task_review_history_schema", "validate_task_review_history", "validate_task_review_history_import",
+            "LabelReview", "LabelReviewError", "apply_label_review", "create_label_review", "label_review_baseline",
+            "label_review_schema", "read_label_review", "revise_label_review", "validate_label_review", "validate_label_review_import",
             "EvaluatorReportError", "inspect_swebench_report", "link_swebench_report", "swebench_result_receipt_schema",
             "WorkflowBookmarks", "WorkflowBookmarksError", "create_workflow_bookmarks", "read_workflow_bookmarks",
             "remove_workflow_bookmark", "save_workflow_bookmark", "validate_workflow_bookmarks", "workflow_bookmarks_schema",
+            "WorkflowFindingReviews", "WorkflowFindingReviewsError", "read_workflow_finding_reviews_file",
+            "record_workflow_finding_review", "validate_workflow_finding_reviews", "workflow_finding_reviews_schema",
         ]))
         for name in tv.__all__:
             self.assertTrue(hasattr(tv, name), name)
@@ -77,7 +85,7 @@ class ApiSurfaceTests(unittest.TestCase):
             "view_schema": "(view_id: 'str') -> 'dict[str, Any]'",
             "view_schemas": "() -> 'dict[str, dict[str, Any]]'",
             "load_plugins": "() -> 'list[str]'",
-            "request_capture_schema": "() -> 'dict[str, Any]'",
+            "request_capture_schema": "(*, profile: 'str' = 'trajviz_client_json_v1') -> 'dict[str, Any]'",
             "task_definitions_schema": "() -> 'dict[str, Any]'",
             "create_task_intents": "(run: 'Trajectory') -> 'TaskIntents'",
             "validate_task_intents": "(run: 'Trajectory', doc: 'TaskIntents | Mapping[str, Any]') -> 'TaskIntents'",
@@ -89,6 +97,29 @@ class ApiSurfaceTests(unittest.TestCase):
                                            "segment_id: 'str') -> 'TaskIntents'",
             "build_task_intent_review": "(run: 'Trajectory', doc: 'TaskIntents | Mapping[str, Any]') -> 'dict[str, Any]'",
             "task_intents_schema": "() -> 'dict[str, Any]'",
+            "label_review_baseline": "(run: 'Trajectory', labels: 'Mapping[str, Any]') -> 'dict[str, Any]'",
+            "create_label_review": "(run: 'Trajectory', labels: 'Mapping[str, Any]') -> 'LabelReview'",
+            "append_task_review_revision": "(run: 'Trajectory', doc: 'TaskReviewHistory | Mapping[str, Any]', "
+                                           "*, result: 'Mapping[str, Any] | TaskIntents', reviewer: 'str', timestamp: 'str', reason: 'str', expected_document_sha256: 'str | None' = None) -> 'TaskReviewHistory'",
+            "create_task_review_history": "(run: 'Trajectory', *, kind: 'TaskReviewKind', baseline: 'Mapping[str, Any] | TaskIntents | None' = None) -> 'TaskReviewHistory'",
+            "read_task_review_history": "(run: 'Trajectory', data: 'bytes') -> 'TaskReviewHistory'",
+            "replay_task_review_revision": "(run: 'Trajectory', doc: 'TaskReviewHistory | Mapping[str, Any]', *, revision: 'int | None' = None) -> 'dict[str, Any]'",
+            "restore_task_review_revision": "(run: 'Trajectory', doc: 'TaskReviewHistory | Mapping[str, Any]', "
+                                            "*, revision: 'int', reviewer: 'str', timestamp: 'str', reason: 'str', expected_document_sha256: 'str | None' = None) -> 'TaskReviewHistory'",
+            "task_review_history_schema": "() -> 'dict[str, Any]'",
+            "validate_task_review_history": "(run: 'Trajectory', doc: 'TaskReviewHistory | Mapping[str, Any]') -> 'TaskReviewHistory'",
+            "validate_task_review_history_import": "(run: 'Trajectory', doc: 'TaskReviewHistory | Mapping[str, Any]', previous: 'TaskReviewHistory | Mapping[str, Any] | None' = None, "
+                                                   "*, expected_kind: 'TaskReviewKind | None' = None) -> 'TaskReviewHistory'",
+            "label_review_schema": "() -> 'dict[str, Any]'",
+            "read_label_review": "(run: 'Trajectory', labels: 'Mapping[str, Any]', data: 'bytes') -> 'LabelReview'",
+            "apply_label_review": "(run: 'Trajectory', labels: 'Mapping[str, Any]', doc: 'LabelReview | Mapping[str, Any]') -> 'dict[str, Any]'",
+            "revise_label_review": "(run: 'Trajectory', labels: 'Mapping[str, Any]', doc: 'LabelReview | Mapping[str, Any]', *, "
+                                   "step_position: 'int', reviewer: 'str', timestamp: 'str', phase: 'str | None' = None, "
+                                   "action: 'str | None' = None, rationale: 'str | None' = None, withdraw: 'bool' = False, "
+                                   "expected_document_sha256: 'str | None' = None) -> 'LabelReview'",
+            "validate_label_review": "(run: 'Trajectory', labels: 'Mapping[str, Any]', doc: 'LabelReview | Mapping[str, Any]') -> 'LabelReview'",
+            "validate_label_review_import": "(run: 'Trajectory', labels: 'Mapping[str, Any]', doc: 'LabelReview | Mapping[str, Any]', "
+                                            "previous: 'LabelReview | Mapping[str, Any] | None' = None) -> 'LabelReview'",
             "inspect_swebench_report": "(data: 'bytes') -> 'dict[str, Any]'",
             "link_swebench_report": "(run: 'Trajectory', data: 'bytes') -> 'dict[str, Any]'",
             "swebench_result_receipt_schema": "() -> 'dict[str, Any]'",
@@ -105,6 +136,7 @@ class ApiSurfaceTests(unittest.TestCase):
                                            "-> 'WorkflowBookmarks'",
             "workflow_bookmarks_schema": "() -> 'dict[str, Any]'",
             "review_extract_schema": "() -> 'dict[str, Any]'",
+            "prepare_masked_replay": "(run: 'Trajectory') -> 'MaskedReplay'",
             "prepare_review_extract": "(run: 'Trajectory', *, fields: 'Iterable[tuple[int, int]]') -> 'ReviewExtract'",
             "review_extract_fields": "(run: 'Trajectory', step_position: 'int', *, offset: 'int' = 0, limit: 'int' = 20) -> 'dict[str, Any]'",
         }
@@ -114,6 +146,8 @@ class ApiSurfaceTests(unittest.TestCase):
             "to_dict": "(self, *, include_raw: 'bool' = False) -> 'dict[str, Any]'",
             "from_dict": "(data: 'Mapping[str, Any]') -> 'Trajectory'",
             "with_request_capture": "(self, capture: 'Mapping[str, Any] | None') -> 'Trajectory'",
+            "record_request_exchanges": "(self, *, profile: 'str', capture_id: 'str', "
+                                        "exchanges: 'Sequence[Mapping[str, Any]]') -> 'dict[str, Any]'",
             "from_steps": "(steps: 'Iterable[Mapping[str, Any]]', *, format: 'str' = 'custom', "
                           "source: 'str | None' = None, sha256: 'str | None' = None, "
                           "warnings: 'Iterable[str]' = (), tokens_estimated: 'bool' = False) -> 'Trajectory'",
@@ -129,11 +163,13 @@ class ApiSurfaceTests(unittest.TestCase):
         for member in ("format_label", "metrics", "health", "agents", "context_pressure", "views", "view",
                        "to_dict", "from_dict", "from_steps", "import_report", "wait_capture",
                        "wait_capture_snapshot_sha256", "with_wait_capture", "request_capture",
-                       "request_capture_snapshot_sha256", "with_request_capture", "task_definitions_snapshot_sha256"):
+                       "request_capture_snapshot_sha256", "with_request_capture", "record_request_exchanges",
+                       "task_definitions_snapshot_sha256"):
             self.assertTrue(hasattr(tv.Trajectory, member), member)
 
     def test_every_error_is_a_trajviz_error(self):
-        for error in (tv.LoadError, tv.ReportError, tv.MissingExtraError, tv.PluginError, tv.RequestCaptureError, tv.TaskDefinitionsError):
+        for error in (tv.LoadError, tv.ReportError, tv.MissingExtraError, tv.PluginError, tv.RequestCaptureError,
+                      tv.TaskDefinitionsError, tv.LabelReviewError):
             self.assertTrue(issubclass(error, tv.TrajVizError), error)
         self.assertTrue(issubclass(tv.MissingExtraError, ImportError))
         self.assertTrue(issubclass(tv.ReportError, ValueError))

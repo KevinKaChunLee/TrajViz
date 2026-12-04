@@ -3,7 +3,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import re
 from typing import Any
+
+from ..tool_failure import tool_call_failed
+
+
+FOREGROUND_SUBAGENT_JOIN = "opencode_v2_foreground_subagent"
+FOREGROUND_SUBAGENT_RESUME = "opencode_v2_foreground_subagent_resume"
+FOREGROUND_SUBAGENT_RECEIPTS = frozenset({FOREGROUND_SUBAGENT_JOIN, FOREGROUND_SUBAGENT_RESUME})
+_FOREGROUND_VERSION = re.compile(r"2\.(?:1|2)\.[0-9]+")
+_PARENT_SCOPE = "_opencode_v2_native_parent"
 
 
 def _dict(value: object) -> dict:
@@ -43,7 +53,66 @@ def _tokens(value: dict) -> dict:
     return tokens
 
 
-def _content(part: dict, message_id: str, position: int) -> dict:
+def _identifier(value: object) -> str:
+    return value if isinstance(value, str) and 0 < len(value) <= 4096 and value.strip() == value else ""
+
+
+def native_subagent_resume_requested(metadata: object) -> bool:
+    """Find a native continuation input independently of its result."""
+    native = _dict(_dict(metadata).get("opencode_v2_tool"))
+    inputs = _dict(_dict(native.get("state")).get("input"))
+    return (native.get("type") == "tool" and native.get("name") == "subagent"
+            and "sessionID" in inputs and inputs["sessionID"] != "")
+
+
+def _foreground_subagent_target(part: dict, *, resume: bool = False) -> str:
+    """A successful foreground result from the released 2.1/2.2 tool."""
+    if part.get("type") != "tool" or part.get("name") != "subagent" or not _identifier(part.get("id")):
+        return ""
+    state = _dict(part.get("state"))
+    inputs = state.get("input")
+    metadata = _dict(state.get("metadata"))
+    if (state.get("status") != "completed" or state.get("error") or metadata.get("status") != "completed"
+            or metadata.get("error") is True or metadata.get("timeout") is True or not isinstance(inputs, dict)):
+        return ""
+    if "background" in inputs and inputs["background"] is not False:
+        return ""
+    content = state.get("content")
+    if not isinstance(content, list) or not any(
+        isinstance(item, dict) and item.get("type") == "text"
+        and isinstance(item.get("text"), str) and item["text"].strip() for item in content
+    ):
+        return ""
+    target = _identifier(metadata.get("sessionID"))
+    if not target or any(metadata[key] != target for key in ("sessionId", "session_id") if key in metadata):
+        return ""
+    if resume:
+        return target if inputs.get("sessionID") == target else ""
+    return target if "sessionID" not in inputs else ""
+
+
+def foreground_subagent_target(call: dict, *, resume: bool = False) -> str:
+    """Recheck the retained native result before interpreting a saved receipt."""
+    metadata = _dict(call.get("metadata"))
+    native = _dict(metadata.get("opencode_v2_tool"))
+    basis = FOREGROUND_SUBAGENT_RESUME if resume else FOREGROUND_SUBAGENT_JOIN
+    if (metadata.get(basis) is not True or call.get("tool_name") != "subagent"
+            or call.get("tool_id") != native.get("id") or call.get("status") != "completed" or tool_call_failed(call)
+            or metadata.get("error") is True or metadata.get("timeout") is True):
+        return ""
+    target = _foreground_subagent_target(native, resume=resume)
+    inputs = call.get("input")
+    if (not target or not isinstance(inputs, dict) or inputs.get("background", False) is not False
+            or metadata.get("status", "completed") != "completed"
+            or any(metadata[key] != target for key in ("sessionID", "sessionId", "session_id") if key in metadata)):
+        return ""
+    if resume:
+        return target if inputs.get("sessionID") == target else ""
+    return target if "sessionID" not in inputs else ""
+
+
+def _content(part: dict, message_id: str, position: int, *, raw_index: int,
+             foreground_profile: bool = False) -> dict:
     result = deepcopy(part)
     kind = part.get("type")
     if kind == "reasoning":
@@ -101,8 +170,18 @@ def _content(part: dict, message_id: str, position: int) -> dict:
         )
     if metadata.get("error") is True or metadata.get("timeout") is True:
         fields["tool_outcomes"] = field_evidence("derived", basis="recorded_tool_error_metadata")
+    ref = {"raw_index": raw_index, "part_index": position,
+           "json_pointer": f"/messages/{raw_index}/content/{position}"}
+    for evidence in fields.values():
+        evidence["source_refs"] = [dict(ref)]
     metadata["field_evidence"] = fields
     metadata["opencode_v2_tool"] = deepcopy(part)
+    metadata.pop(FOREGROUND_SUBAGENT_JOIN, None)
+    metadata.pop(FOREGROUND_SUBAGENT_RESUME, None)
+    if foreground_profile and _foreground_subagent_target(part):
+        metadata[FOREGROUND_SUBAGENT_JOIN] = True
+    elif foreground_profile and _foreground_subagent_target(part, resume=True):
+        metadata[FOREGROUND_SUBAGENT_RESUME] = True
     result["state"] = state
     return result
 
@@ -167,12 +246,19 @@ def normalize_opencode_v2(raw: dict, *, capture_charges: bool = False) -> dict:
         return raw
     raw["_opencode_v2_messages"] = deepcopy(records)
     root_id = _text(root_info.get("id"))
+    versions = {root_id: {_text(root_info.get("version"))}}
+    manifest = raw.get("session_manifest")
+    for member in manifest if isinstance(manifest, list) else ():
+        info = _dict(_dict(member).get("info"))
+        if session := _identifier(info.get("id")):
+            versions.setdefault(session, set()).add(_text(info.get("version")))
     root_info.setdefault("directory", _dict(root_info.get("location")).get("directory", ""))
     messages: list[dict[str, Any]] = []
     errors: list[str] = []
     warning_errors: list[str] = []
     terminal_error: str | None = None
     control_count = 0
+    native_parents: dict[str, set[str]] = {}
     for raw_index, record in enumerate(records):
         if not isinstance(record, dict):
             continue
@@ -186,10 +272,21 @@ def normalize_opencode_v2(raw: dict, *, capture_charges: bool = False) -> dict:
                 record["info"].pop("_charge_evidence", None)
                 if evidence["facts"] or evidence["truncated_facts"]:
                     record["info"]["_charge_evidence"] = evidence
+            previous_index = record["info"].get("rawIndex")
+            if type(previous_index) is int and previous_index >= 0:
+                record["info"]["_opencode_legacy_raw_index"] = previous_index
+            record["info"].update(rawIndex=raw_index, _opencode_native_record="wrapped")
+            record["info"].pop(_PARENT_SCOPE, None)
             messages.append(record)
             continue
         kind = _text(record.get("type"))
         session_id = _text(record.get("sessionID")) or root_id
+        native_session = _identifier(record.get("sessionID"))
+        parent = _identifier(record.get("parentSessionID"))
+        if kind and native_session and parent:
+            # Lifecycle records keep their native parent assertion even though
+            # they do not become normalized Workflow steps.
+            native_parents.setdefault(native_session, set()).add(parent)
         if session_id == root_id and kind in {"user", "assistant", "shell", "compaction"}:
             # A resumed turn supersedes the preceding terminal outcome. Keep
             # that earlier failure in its native record and history warnings.
@@ -225,11 +322,13 @@ def normalize_opencode_v2(raw: dict, *, capture_charges: bool = False) -> dict:
             if identity is not None:
                 info["_pricing_identity"] = identity
         info.update({"role": role, "sessionID": _text(record.get("sessionID")) or root_id,
-                     "opencode_event_type": kind})
+                     "opencode_event_type": kind, "rawIndex": raw_index, "_opencode_native_record": "typed"})
         if kind == "compaction":
             status = _text(record.get("status"))
             info.update({"type": "compaction" if status == "completed" else f"compaction-{status or 'unknown'}",
                          "reason": record.get("reason", ""), "compaction_status": status})
+        if native_session and parent and parent != native_session:
+            info[_PARENT_SCOPE] = parent
         for key in ("isSubAgent", "parentSessionID", "sessionDepth", "sessionTitle"):
             if key in record:
                 info[key] = record[key]
@@ -255,7 +354,9 @@ def normalize_opencode_v2(raw: dict, *, capture_charges: bool = False) -> dict:
             info["tokens"] = _tokens(record["tokens"])
         parts = []
         if kind == "assistant":
-            parts = [_content(part, _text(record.get("id")), i)
+            declared = versions.get(session_id, set())
+            foreground_profile = len(declared) == 1 and bool(_FOREGROUND_VERSION.fullmatch(next(iter(declared))))
+            parts = [_content(part, _text(record.get("id")), i, raw_index=raw_index, foreground_profile=foreground_profile)
                      for i, part in enumerate(record.get("content", []) if isinstance(record.get("content"), list) else [])
                      if isinstance(part, dict)]
         elif kind == "shell":
@@ -289,6 +390,9 @@ def normalize_opencode_v2(raw: dict, *, capture_charges: bool = False) -> dict:
                 "derived" if observed else "unavailable", basis="recorded_shell_exit",
                 reason=None if observed else "terminal_exit_not_recorded",
             )
+            ref = {"raw_index": raw_index, "part_index": None, "json_pointer": f"/messages/{raw_index}"}
+            for evidence in fields.values():
+                evidence["source_refs"] = [dict(ref)]
             parts[0]["state"]["metadata"]["field_evidence"] = fields
         else:
             text = record.get("summary") if kind == "compaction" else record.get("text")
@@ -310,6 +414,12 @@ def normalize_opencode_v2(raw: dict, *, capture_charges: bool = False) -> dict:
         if kind == "assistant" and not info.get("finish") and not _dict(record.get("time")).get("completed"):
             parts.insert(0, {"type": "step-start"})
         messages.append({"info": info, "parts": parts})
+    conflicting_parents = {session for session, parents in native_parents.items() if len(parents) > 1 or session in parents}
+    if conflicting_parents:
+        for message in messages:
+            info = message["info"]
+            if info.get(_PARENT_SCOPE) and info["sessionID"] in conflicting_parents:
+                del info[_PARENT_SCOPE]
     raw["messages"] = messages
     raw["_opencode_v2"] = True
     raw["_opencode_v2_control_count"] = control_count

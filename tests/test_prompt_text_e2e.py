@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
@@ -266,6 +267,39 @@ def test_stale_selection_recovers_current_run_choices_before_gradio_preprocessin
     assert gr.Dropdown(choices=selector["choices"]).preprocess(selector["value"]) == selector["value"]
 
 
+def test_language_change_recovers_prompt_selection_before_dropdown_choices_arrive():
+    from gradio.state_holder import SessionState
+
+    from agent_trajviz.insight.ui.shared import record_latest_run
+
+    run = _run("language-current")
+    old_id = prompt_tab.outputs(_run("language-previous"))[0]["value"]
+    selected = prompt_tab.outputs(run)[0]["value"]
+    with gr.Blocks() as app:
+        refs = prompt_tab.layout()
+        state_run = gr.State()
+        language = gr.Radio(["en", "zh-CN"], value="en")
+        navigation = gr.State()
+        prompt_tab.bind(refs, SimpleNamespace(state_run=state_run), (), language=language, navigation=navigation)
+    callback = next(callback for callback in app.fns.values() if (language._id, "change") in callback.targets)
+    state = SessionState(app)
+    state[state_run._id] = run
+    request = gr.Request(session_hash="prompt-language-before-choices")
+    record_latest_run(request.session_hash, run)
+    try:
+        # On Gradio 6.14 the browser can send a selection while its server-side
+        # dropdown still has the initial empty choices, or just after a new load.
+        assert not refs.request.choices
+        result = asyncio.run(app.process_api(
+            callback, [None, old_id, None, "auto", "zh-CN", None], state=state, request=request,
+            session_hash=request.session_hash,
+        ))["data"]
+        assert result[-6]["value"] == selected
+        assert "主智能体" in result[-6]["choices"][0][0]
+    finally:
+        record_latest_run(request.session_hash, None)
+
+
 def test_prompt_callbacks_keep_selection_and_language_input_arity():
     from gradio.helpers import special_args
 
@@ -275,10 +309,14 @@ def test_prompt_callbacks_keep_selection_and_language_input_arity():
     with gr.Blocks() as app:
         state = gr.State(run)
         language = gr.State("en")
+        navigation = gr.State({"epoch": "prompt-callback"})
         refs = prompt_tab.layout()
         trigger = gr.Button("Load test trajectory")
         event = trigger.click(fn=lambda: run, outputs=[state])
-        prompt_tab.bind(refs, SimpleNamespace(state_run=state, state_dark=gr.State(False)), [event], language=language)
+        prompt_tab.bind(
+            refs, SimpleNamespace(state_run=state, state_dark=gr.State(False)),
+            [event], language=language, navigation=navigation,
+        )
     callbacks = [fn for fn in app.fns.values() if getattr(fn.fn, "__name__", "").startswith("on_prompt_")]
     assert callbacks
     selected_id = run.view("prompt_construction").data["selected_request"]["id"]
@@ -288,13 +326,15 @@ def test_prompt_callbacks_keep_selection_and_language_input_arity():
         for callback in callbacks:
             parameters = inspect.signature(callback.fn).parameters
             assert len([name for name in parameters if name != "request"]) == len(callback.inputs)
-            assert callback.inputs[0] is state and callback.inputs[-1] is language
+            assert callback.inputs[0] is state and callback.inputs[-2:] == [language, navigation]
             inputs = []
             for component in callback.inputs:
                 if component is state:
                     inputs.append(run)
                 elif component is language:
                     inputs.append("en")
+                elif component is navigation:
+                    inputs.append({"epoch": "prompt-callback"})
                 elif component is refs.capture.state:
                     inputs.append(prompt_tab.prompt_capture.initial_state(run))
                 elif component is refs.capture.source:

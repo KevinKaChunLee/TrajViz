@@ -140,14 +140,39 @@ def _fields(values: Any, *, empty: str = "Not recorded") -> str:
                       "<code>" + html.escape(str(value)[:96]) + "</code>" for value in values[:16]) or text(empty)
 
 
-def provenance_html(detail: Mapping[str, Any]) -> str:
+def _source_bindings(detail: Mapping[str, Any], workflow_epoch: str | None) -> str:
+    bindings = detail.get("source_bindings")
+    if not isinstance(bindings, list) or not bindings:
+        return ""
+    items = []
+    for item in bindings[:40]:
+        if not isinstance(item, Mapping) or type(item.get("step_position")) is not int or item["step_position"] < 0:
+            continue
+        position = item["step_position"]
+        target, source = (html.escape(str(item.get(name, ""))[:512]) for name in ("request_pointer", "source_pointer"))
+        label = text("Workflow position {position}", position=position)
+        if workflow_epoch:
+            epoch = html.escape(workflow_epoch, quote=True)
+            label = f"<a href='#tv-position-{position}' data-prompt-source-epoch='{epoch}'>{label}</a>"
+        items.append(f"<li><code>{target}</code> · {label} <code>{source}</code></li>")
+    extra = "<p>" + text("Evidence JSON lists all source links.") + "</p>" if len(bindings) > 40 else ""
+    return ("<details><summary>" + text("Recorded source links") + "</summary><p>"
+            + text("The capture declares these source locations. Their recorded values match the saved request.")
+            + "</p><ul>" + "".join(items) + "</ul>" + extra + "</details>")
+
+
+def provenance_html(detail: Mapping[str, Any], *, workflow_epoch: str | None = None) -> str:
     if detail.get("capture_basis") != "recorded_client_json":
         return ""
     parts = ["<div class='pc-client-meta'><strong>" + text("Recorded client JSON") + "</strong> · "
              + text("Provider processing is not recorded.") + "<details><summary>" + text("Client request provenance") + "</summary><dl>"]
     sources = detail.get("sources")
     source = sources[0] if isinstance(sources, (list, tuple)) and sources and isinstance(sources[0], Mapping) else {}
+    response = detail.get("response")
+    response = response if isinstance(response, Mapping) else {}
     for value, label in ((source.get("capture_id"), "Capture ID"), (detail.get("id"), "Request ID"),
+                         (response.get("response_id"), "Response ID"), (response.get("status"), "Recorded response status"),
+                         (response.get("finish_reason"), "Recorded finish reason"),
                          (source.get("capture_sha256"), "Request capture SHA-256"), (detail.get("provider"), "Recorded provider")):
         if isinstance(value, str):
             parts.append("<dt>" + text(label) + "</dt><dd><code>" + html.escape(value[:512]) + "</code></dd>")
@@ -160,7 +185,7 @@ def provenance_html(detail: Mapping[str, Any]) -> str:
         parts.append("<strong>" + text("Recorded request parameters") + "</strong><pre>" + preview + "</pre>")
         if shortened:
             parts.append("<p>" + text("Parameter preview shortened.") + "</p>")
-    return "".join(parts) + "</details></div>"
+    return "".join(parts) + "</details>" + _source_bindings(detail, workflow_epoch) + "</div>"
 
 
 def parameter_changes_html(detail: Mapping[str, Any]) -> str:

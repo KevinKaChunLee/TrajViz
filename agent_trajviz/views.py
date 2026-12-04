@@ -43,6 +43,7 @@ from .insight.context_usage import (
 )
 
 if TYPE_CHECKING:
+    from .insight.workflow_finding_reviews import WorkflowFindingReviews
     from .api import Trajectory
     from .insight.analysis import Analysis
     from .insight.pricing_bindings import PricingBindings
@@ -261,19 +262,33 @@ def _repository_evidence(run: Trajectory, a: Analysis, *, offset: int = 0, limit
     return build_repository_evidence(run, offset=offset, limit=limit)
 
 
-def _workflow_diagnostics(run: Trajectory, a: Analysis, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+def _repository_lineage(run: Trajectory, a: Analysis, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+    from .insight.repository_lineage import build_repository_lineage
+
+    return build_repository_lineage(run, offset=offset, limit=limit)
+
+
+def _workflow_diagnostics(
+    run: Trajectory, a: Analysis, *, offset: int = 0, limit: int = 100,
+    reviews: WorkflowFindingReviews | Mapping[str, Any] | None = None,
+    labels: Mapping[str, Any] | None = None, label_offset: int = 0, label_limit: int = 20,
+) -> dict[str, Any]:
     from .insight.workflow_diagnostics import build_workflow_diagnostics
 
-    return build_workflow_diagnostics(run, offset=offset, limit=limit)
+    return build_workflow_diagnostics(run, offset=offset, limit=limit, reviews=reviews,
+                                      labels=labels, label_offset=label_offset, label_limit=label_limit)
 
 
 def _diagnostic_recommendations(
     run: Trajectory, a: Analysis, *, offset: int = 0, limit: int = 100,
     validation_links: Mapping[str, Any] | None = None,
+    candidate: Trajectory | None = None,
+    experiment: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .insight.recommendations import build_diagnostic_recommendations
 
-    return build_diagnostic_recommendations(run, offset=offset, limit=limit, validation_links=validation_links)
+    return build_diagnostic_recommendations(run, offset=offset, limit=limit, validation_links=validation_links,
+                                            candidate=candidate, experiment=experiment)
 
 
 def _artifact_inventory(
@@ -444,12 +459,23 @@ _SPECS: dict[str, _Spec] = {
             "offset": "Zero-based row offset within each evidence table (default 0).",
             "limit": "Maximum rows per evidence table, from 1 to 200 (default 100).",
         }),
+    "repository_lineage": _Spec(
+        "summary", "Repository lineage",
+        "Recorded file versions, patch hunks, renames, and revision observations with task and Workflow references.",
+        _repository_lineage, {
+            "offset": "Zero-based observation offset (default 0).",
+            "limit": "Maximum observations to return, from 1 to 200 (default 100).",
+        }),
     "workflow_diagnostics": _Spec(
         "table", "Workflow observations",
         "Structural workflow phases and repeated recorded operations with exact source references and coverage.",
         _workflow_diagnostics, {
             "offset": "Zero-based finding offset (default 0).",
             "limit": "Maximum findings to return, from 1 to 200 (default 100).",
+            "reviews": "Optional local reviewer opinions pinned to this recording and detector results.",
+            "labels": "Optional loaded label document to display beside recorded structural phases.",
+            "label_offset": "Zero-based recording position for the label comparison (default 0).",
+            "label_limit": "Maximum label comparisons to return, from 1 to 200 (default 20).",
         }),
     "diagnostic_recommendations": _Spec(
         "summary", "Suggested checks",
@@ -458,6 +484,8 @@ _SPECS: dict[str, _Spec] = {
             "offset": "Zero-based proposal offset (default 0).",
             "limit": "Maximum proposals to return, from 1 to 200 (default 100).",
             "validation_links": "Optional snapshot-bound reviewer links between findings and recorded verification attempts.",
+            "candidate": "Optional second Trajectory paired with the experiment receipt.",
+            "experiment": "Optional versioned receipt linking the proposal and two recorded verification outcomes.",
         }),
     "artifact_inventory": _Spec(
         "table", "Artifact references",
@@ -844,6 +872,9 @@ def build_view(run: Trajectory, analysis: Analysis, view_id: str, options: Mappi
         available = data["window"]["total_changes"] or data["window"]["total_tests"]
         availability = {"status": "partial" if available else "unavailable",
                         "basis": "recorded_change_and_verification_evidence", "fields": {}}
+    elif view_id == "repository_lineage":
+        availability = {"status": "partial" if data["window"]["total"] else "unavailable",
+                        "basis": "recorded_repository_lineage", "fields": {}}
     elif view_id == "execution_evidence":
         availability = {
             "status": "partial" if data["scope"]["total_nodes"] else "unavailable",
@@ -873,6 +904,19 @@ def build_view(run: Trajectory, analysis: Analysis, view_id: str, options: Mappi
         from .insight.review_notes import review_notes_input_sources
 
         sources = (*sources, *input_sources(run.source, run.raw), *review_notes_input_sources(options.get("notes")))
+    if view_id == "workflow_diagnostics":
+        from ._fileio import input_sources
+        from .insight.workflow_finding_reviews import WorkflowFindingReviews
+
+        reviews = options.get("reviews")
+        if isinstance(reviews, WorkflowFindingReviews) and reviews._input_sources:
+            sources = (*sources, *input_sources(run.source, run.raw), *reviews._input_sources)
+    if view_id == "diagnostic_recommendations" and options.get("candidate") is not None:
+        from ._fileio import input_sources
+
+        candidate = options["candidate"]
+        sources = (*sources, *input_sources(run.source, run.raw),
+                   *input_sources(candidate.source, candidate.raw), *candidate._artifact_input_sources)
     if sources:
         object.__setattr__(view, "_input_sources", tuple(dict.fromkeys(sources)))
     return view
@@ -967,7 +1011,7 @@ def export_json(
     directory is created if needed; existing files of the same names are
     replaced atomically per file. View ids must be valid export filenames and
     cannot collide with ``index`` or ``trajectory``. Output cannot replace
-    files consumed by the trajectory, label or review views. Copying the view
+    files consumed by the trajectory or its views. Copying the view
     mapping preserves these safeguards.
     """
     from . import __version__

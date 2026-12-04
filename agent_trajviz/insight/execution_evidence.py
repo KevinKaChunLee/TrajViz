@@ -18,7 +18,10 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from weakref import ref as weakref_ref
 
-from .native_evidence import get_field_evidence, is_copied_context, is_deterministic_step
+from .formats.opencode_v2 import (
+    FOREGROUND_SUBAGENT_JOIN, FOREGROUND_SUBAGENT_RESUME, foreground_subagent_target, native_subagent_resume_requested,
+)
+from .native_evidence import atif_named_child_references, get_field_evidence, is_copied_context, is_deterministic_step
 from .parser import spawned_child_session_id
 from .task_evidence import source_reference
 from ..tool_vocab import SPAWN_TOOL_NAMES
@@ -226,6 +229,44 @@ def _refs(base: dict[str, Any], values: Any = ()) -> list[dict[str, Any]]:
             ref["tool_call_index"] = base.get("tool_call_index")
             result.append(_safe_reference(ref))
     return result or [_safe_reference(dict(base))]
+
+
+def _opencode_native_parent_ref(context: dict[str, Any], positions: list[int], *, parent: str,
+                                child: str) -> dict[str, Any] | None:
+    known_parents = set()
+    anchor = None
+    for position in positions:
+        row = context["steps"][position]
+        native_parent = _text(row.get("_opencode_v2_native_parent"))
+        if row.get("session_id") != child or not native_parent or is_copied_context(row):
+            continue
+        known_parents.add(native_parent)
+        raw_index = row.get("raw_index")
+        if native_parent == parent and anchor is None and type(raw_index) is int and raw_index >= 0:
+            anchor = {**_reference(context, position), "json_pointer": f"/messages/{raw_index}/parentSessionID"}
+    return anchor if known_parents == {parent} else None
+
+
+def _opencode_native_join_refs(call: dict[str, Any], base: dict[str, Any]) -> tuple[dict, dict] | None:
+    """Resolve both fields to the same source tool part before linking a receipt."""
+    facts = [get_field_evidence(call, key, tool=True) for key in ("tool_inputs", "tool_outcomes")]
+    refs = [fact["source_refs"] for fact in facts]
+    if any(fact["status"] not in {"observed", "derived"} or len(fact["source_refs"]) != 1 for fact in facts):
+        return None
+    source, outcome = refs[0][0], refs[1][0]
+    if source.get("member_id") != outcome.get("member_id"):
+        return None
+    ordinal, part = source.get("raw_index"), source.get("part_index")
+    if type(ordinal) is not int or ordinal != base.get("raw_index") or type(part) is not int:
+        return None
+    pointer = f"/messages/{ordinal}/content/{part}"
+    if any(ref.get("call_id") != base["call_id"] or ref.get("session_id") != base["session_id"]
+           or ref.get("raw_index") != ordinal or ref.get("part_index") != part or ref.get("json_pointer") != pointer
+           for ref in (source, outcome)):
+        return None
+    request, = _refs(base, [{**source, "json_pointer": pointer + "/state/input"}])
+    receipt, = _refs(base, [{**outcome, "json_pointer": pointer + "/state/metadata"}])
+    return request, receipt
 
 
 def _timing(record: dict[str, Any], ref: dict[str, Any], *, tool: bool = False, format_id: str = "") -> ExecutionTiming:
@@ -476,9 +517,12 @@ def build_execution_index(run: Trajectory) -> ExecutionIndex:
         metadata = _mapping(step.get("_atif"))
         if isinstance(metadata.get("parent_document_pointer"), str):
             native_parents[cid].add(("atif", metadata["parent_document_pointer"]))
-        elif _text(step.get("parent_session_id")) or "parent_agent_id" in step:
-            native_parents[cid].add((_text(step.get("parent_session_id")) or _text(step.get("session_id")),
-                                     _text(step.get("parent_agent_id"))))
+        else:
+            parent_session = _text(step.get("parent_session_id"))
+            parent_agent = _text(step.get("parent_agent_id"))
+            if (parent_agent or parent_session and parent_session != _text(step.get("session_id"))
+                    or step.get("is_sub_agent") and (parent_session or "parent_agent_id" in step)):
+                native_parents[cid].add((parent_session or _text(step.get("session_id")), parent_agent))
         runtime = not is_copied_context(step)
         node_id = f"step:{position}"
         if not add_node({"id": node_id, "kind": "step", "context_id": cid,
@@ -544,20 +588,21 @@ def build_execution_index(run: Trajectory) -> ExecutionIndex:
             if (left, right) in parent_candidates:
                 candidates.update(parent_candidates[left, right])
                 continue
-            before = set(candidates)
+            matches: set[str] = set()
             if left == "atif":
                 parent_entry = context_by_key.get(("atif", right))
                 if parent_entry:
-                    candidates.add(parent_entry["id"])
+                    matches.add(parent_entry["id"])
             elif right:
-                candidates.update(target for target in native_contexts.get(right, set())
-                                  if context_by_id[target]["native_scope"]["session_id"] in {left, None})
+                matches.update(target for target in native_contexts.get(right, set())
+                               if context_by_id[target]["native_scope"]["session_id"] in {left, None})
             else:
                 # A nested child's parent thread is itself a child. Agents that
                 # share the root's session ID are not that session's context.
                 session = context_by_key.get(("session", left))
-                candidates.update(native_roots.get(left) or ({session["id"]} if session else set()))
-            parent_candidates[left, right] = candidates - before
+                matches.update(native_roots.get(left) or ({session["id"]} if session else set()))
+            parent_candidates[left, right] = matches
+            candidates.update(matches)
         candidates.discard(cid)
         if len(candidates) == 1:
             context["parent_context_id"] = next(iter(candidates))
@@ -662,12 +707,36 @@ def build_execution_index(run: Trajectory) -> ExecutionIndex:
         return (next(iter(found)), "resolved") if found else (None, "missing")
 
     # Known metadata must identify a child; a tool's name alone creates no edge.
+    atif_targets: dict[tuple[str, str], set[str]] = defaultdict(set)
+    if run.format == "atif":
+        for context in contexts:
+            identity = context["native_scope"]["trajectory_id"]
+            if identity:
+                for profile, parent in native_parents[context["id"]]:
+                    if profile == "atif":
+                        atif_targets[parent, identity].add(context["id"])
     for (position, ti), call_id in call_nodes.items():
         call = steps[position]["tool_calls"][ti]
+        if run.format == "atif":
+            caller = context_by_id[position_context[position]]
+            pointer = caller["native_scope"]["document_pointer"]
+            if isinstance(pointer, str):
+                for child, child_refs in atif_named_child_references(steps[position], call).items():
+                    candidates = atif_targets.get((pointer, child), set())
+                    target = next(iter(candidates)) if len(candidates) == 1 else None
+                    resolution = ("resolved" if target else "ambiguous" if candidates
+                                  else "unresolved" if indexed_steps < source_count else "missing")
+                    relation("spawns", call_id, context_by_id[target]["node_id"] if target else None,
+                             target_context=target, native=child, resolution=resolution,
+                             basis="scoped_native_launch_call_reference",
+                             refs=_refs(_reference(reference_context, position, ti), child_refs),
+                             action="spawn_agent", status="acknowledged")
         name = _text(call.get("tool_name"))
         if name.rsplit(".", 1)[-1] not in SPAWN_TOOL_NAMES or run.format == "codex":
             continue
         metadata = _mapping(call.get("metadata"))
+        if native_subagent_resume_requested(metadata):
+            continue
         native = spawned_child_session_id(metadata, caller_session_id=_text(steps[position].get("session_id"))) or _text(metadata.get("agentId"))
         if not native:
             continue
@@ -701,10 +770,11 @@ def build_execution_index(run: Trajectory) -> ExecutionIndex:
             parent_cid = parent_context["id"] if parent_context else context["parent_context_id"]
             if not parent_cid:
                 continue
-            # An OTLP parent_id is a span ID, never a row ID; that converter
-            # derives the launch call itself from span ancestry.
+            # Claude child parent IDs are in-thread message ancestry. OTLP
+            # parent IDs name spans. Neither is the row that launched the
+            # child; the explicitly recorded call ID is scoped to its parent.
             owner_id = metadata.get("launch_parent_step_id") or (
-                None if isinstance(step.get("_otel"), dict) else step.get("parent_id"))
+                None if run.format == "claude_code" or isinstance(step.get("_otel"), dict) else step.get("parent_id"))
             for native_call in sorted(native_calls):
                 for owner_pos, owner_ti in call_ids.get((parent_cid, native_call), []):
                     if owner_id and owner_id not in {steps[owner_pos].get("id"), steps[owner_pos].get("message_id")}:
@@ -863,6 +933,66 @@ def build_execution_index(run: Trajectory) -> ExecutionIndex:
         if edge["kind"] == "spawns" and edge["participates_in_runtime"] and len(launch_owners.get(edge["target_context_id"], set())) > 1:
             edge["resolution"] = "ambiguous"
             edge["to_node_id"] = None
+    if run.format == "opencode":
+        def opencode_receipt(owner: dict[str, Any], *, resume: bool = False) -> tuple[str, dict, dict] | None:
+            source = owner["source_ref"]
+            if (owner["kind"] != "tool_call" or not owner["participates_in_runtime"]
+                    or not source.get("call_id") or not source.get("session_id")):
+                return None
+            call = steps[source["step_position"]]["tool_calls"][source["tool_call_index"]]
+            child = foreground_subagent_target(call, resume=resume)
+            if not child or sum(not is_copied_context(steps[position])
+                                for position, _ in call_ids[owner["context_id"], source["call_id"]]) != 1:
+                return None
+            refs = _opencode_native_join_refs(call, source)
+            return (child, *refs) if refs is not None else None
+
+        verified_launches: dict[tuple[str, str], tuple[dict, dict, dict, int | None]] = {}
+        live_launches = [edge for edge in relations if edge["kind"] == "spawns" and edge["resolution"] == "resolved"
+                         and edge["target_context_id"] and edge["from_node_id"] and edge["participates_in_runtime"]]
+        for launch in live_launches:
+            owner = node_by_id[launch["from_node_id"]]
+            child_id = launch["target_native_identity"]
+            target = context_by_id[launch["target_context_id"]]
+            observed = opencode_receipt(owner)
+            if (observed is None or observed[0] != child_id or target["parent_context_id"] != owner["context_id"]):
+                continue
+            _, request_ref, receipt_ref = observed
+            child_ref = _opencode_native_parent_ref(reference_context, context_rows[target["id"]],
+                                                     parent=request_ref["session_id"], child=child_id)
+            if child_ref is None:
+                continue
+            verified_launches[owner["context_id"], child_id] = target, child_ref, receipt_ref, owner["timing"]["end_ns"]
+            relation("waits_for", owner["id"], target["node_id"], target_context=target["id"], native=child_id,
+                     basis=FOREGROUND_SUBAGENT_JOIN, refs=[request_ref, child_ref], action="subagent", status="requested")
+            relation("completion_observed", owner["id"], target["node_id"], target_context=target["id"], native=child_id,
+                     basis=FOREGROUND_SUBAGENT_JOIN, refs=[request_ref, receipt_ref], action="subagent", status="completed")
+
+        # A follow-up receipt establishes a new parent observation only. The
+        # original launch owns the child lane, which may span several turns.
+        for call_node in call_nodes.values() if verified_launches else ():
+            owner = node_by_id[call_node]
+            observed = opencode_receipt(owner, resume=True)
+            if observed is None:
+                continue
+            child_id, request_ref, receipt_ref = observed
+            prior = verified_launches.get((owner["context_id"], child_id))
+            if prior is None:
+                continue
+            target, child_ref, launch_ref, launch_end = prior
+            call_start = owner["timing"]["start_ns"]
+            if (launch_ref["session_id"] != request_ref["session_id"]
+                    or launch_ref["step_position"] >= request_ref["step_position"]
+                    or launch_ref["raw_index"] >= request_ref["raw_index"]
+                    or (launch_end is not None and call_start is not None and launch_end > call_start)):
+                continue
+            relation("waits_for", call_node, target["node_id"], target_context=target["id"], native=child_id,
+                     basis=FOREGROUND_SUBAGENT_RESUME, refs=[request_ref, child_ref, launch_ref],
+                     action="subagent", status="requested")
+            relation("completion_observed", call_node, target["node_id"], target_context=target["id"], native=child_id,
+                     basis=FOREGROUND_SUBAGENT_RESUME, refs=[request_ref, receipt_ref, launch_ref],
+                     action="subagent", status="completed")
+
     launches_by_context: dict[str, list[dict[str, Any]]] = defaultdict(list)
     completions_by_context: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for edge in relations:
@@ -889,10 +1019,12 @@ def build_execution_index(run: Trajectory) -> ExecutionIndex:
                          "missing_or_ambiguous_refs": sum(edge["resolution"] != "resolved" for edge in branch_launches),
                          "own_recorded_usage": context["recorded_usage"]})
     for edge in relations:
-        if edge["kind"] == "spawns" and edge["participates_in_runtime"] and edge["resolution"] in {"missing", "ambiguous"} and edge["target_context_id"] is None:
+        if edge["kind"] == "spawns" and edge["participates_in_runtime"] and edge["resolution"] in {
+            "missing", "ambiguous", "unresolved",
+        } and edge["target_context_id"] is None:
             branches.append({"context_id": None, "target_native_identity": edge["target_native_identity"],
                              "launch_ref": edge["source_refs"][0] if edge["source_refs"] else None,
-                             "launch_resolution": edge["resolution"], "child_capture_status": "missing" if edge["resolution"] == "missing" else "ambiguous",
+                             "launch_resolution": edge["resolution"], "child_capture_status": edge["resolution"],
                              "completion_observations": [], "missing_or_ambiguous_refs": 1, "own_recorded_usage": None})
     for edge in relations:
         if edge["resolution"] != "resolved":

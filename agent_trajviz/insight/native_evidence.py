@@ -28,6 +28,57 @@ def atif_metadata(step: dict) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
+def spans_atif_archive_members(steps) -> bool:
+    """Whether a timestamp population spans independent ATIF member clocks."""
+    members = {member for step in steps if not is_copied_context(step)
+               and isinstance(member := atif_metadata(step).get("archive_member_id"), str) and member}
+    return len(members) > 1
+
+
+def atif_named_child_references(step: dict[str, Any], call: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    """Return scoped child IDs and exact ATIF results that name them."""
+    step_pointer = atif_metadata(step).get("step_pointer")
+    call_id = call.get("tool_id")
+    metadata = call.get("metadata")
+    if not isinstance(step_pointer, str) or not isinstance(call_id, str) or not isinstance(metadata, dict):
+        return {}
+    call_pointer = atif_metadata(metadata).get("json_pointer")
+    prefix = f"{step_pointer}/tool_calls/"
+    if not isinstance(call_pointer, str) or not call_pointer.startswith(prefix):
+        return {}
+    call_slot = call_pointer[len(prefix):]
+    if not call_slot.isascii() or not call_slot.isdecimal():
+        return {}
+    facts = get_field_evidence(call, "tool_inputs", tool=True)
+    if facts["status"] not in {"observed", "derived"} or not any(
+        ref.get("call_id") == call_id and ref.get("json_pointer") == call_pointer + "/arguments"
+        for ref in facts["source_refs"]
+    ):
+        return {}
+    observations = metadata.get("_atif_observations")
+    if not isinstance(observations, list):
+        return {}
+    prefix = f"{step_pointer}/observation/results/"
+    found: dict[str, list[dict[str, str]]] = {}
+    for result in observations:
+        if not isinstance(result, dict) or result.get("source_call_id") != call_id:
+            continue
+        where, children = result.get("json_pointer"), result.get("subagent_trajectory_ref")
+        if not isinstance(where, str) or not where.startswith(prefix) or not isinstance(children, list):
+            continue
+        result_slot = where[len(prefix):]
+        if not result_slot.isascii() or not result_slot.isdecimal():
+            continue
+        for index, child in enumerate(children):
+            identity = child.get("trajectory_id") if isinstance(child, dict) else None
+            pointer = f"{where}/subagent_trajectory_ref/{index}"
+            if isinstance(identity, str) and 0 < len(identity) <= 4096 and len(pointer) <= 4096:
+                refs = found.setdefault(identity, [])
+                if len(refs) < 4:
+                    refs.append({"call_id": call_id, "json_pointer": pointer})
+    return found
+
+
 def is_deterministic_step(step: dict) -> bool:
     """Whether a saved ATIF step explicitly records zero model calls."""
     count = atif_metadata(step).get("llm_call_count")
@@ -90,11 +141,7 @@ def field_evidence(
     return {"status": status, "basis": basis, "reason": reason, "source_refs": refs}
 
 
-def get_field_evidence(record: dict, field: str, *, tool: bool = False) -> dict[str, Any]:
-    """Read copied provenance, falling back to unknown for unstamped snapshots."""
-    owner = record.get("metadata") if tool else record
-    owner = owner if isinstance(owner, dict) else {}
-    sidecar = owner.get("field_evidence")
+def _saved_field(sidecar: Any, field: str) -> dict | None:
     if isinstance(sidecar, dict) and field in sidecar:
         entry = sidecar[field]
         if isinstance(entry, dict):
@@ -106,7 +153,20 @@ def get_field_evidence(record: dict, field: str, *, tool: bool = False) -> dict[
             except (TypeError, ValueError):
                 pass
         return field_evidence("unknown", basis="invalid_evidence_metadata", reason="malformed_field_evidence")
+    return None
+
+
+def get_field_evidence(record: dict, field: str, *, tool: bool = False) -> dict[str, Any]:
+    """Read copied provenance, falling back to unknown for unstamped snapshots."""
+    owner = record.get("metadata") if tool else record
+    owner = owner if isinstance(owner, dict) else {}
     telemetry = owner.get("_otel")
+    # Old normalized OTLP exports may have a generic tool sidecar inferred
+    # from placeholder input/output. The telemetry adapter is authoritative.
+    captured_telemetry = isinstance(telemetry, dict) and telemetry.get("profile") == "claude_code"
+    checked = _saved_field(telemetry.get("field_evidence") if captured_telemetry else owner.get("field_evidence"), field)
+    if checked is not None:
+        return checked
     if isinstance(telemetry, dict):
         fields = telemetry.get("fields")
         reasons = telemetry.get("reasons")
@@ -207,6 +267,12 @@ def _member_id(step: dict, raw: dict | None) -> str | None:
     members = manifest.get("members", []) if isinstance(manifest, dict) else []
     members = [member for member in members if isinstance(member, dict) and isinstance(member.get("id"), str)
                and member.get("status") == "included" and member.get("role") != "container"]
+    # The adapter records this pointer only for a message in the loaded
+    # buffer. Consolidated child messages share that buffer with the root.
+    if (raw or {}).get("_source_format") == "opencode" and len(members) == 1:
+        pointer = f"/messages/{step.get('raw_index')}"
+        if any(ref.get("json_pointer") == pointer for ref in get_field_evidence(step, "text")["source_refs"]):
+            return _identity(members[0]["id"])
     source = step.get("source_path")
     session = _identity(step.get("session_id"))
     candidates = []
@@ -249,7 +315,9 @@ def attach_source_refs(steps: list[dict], *, raw: dict | None = None) -> None:
 
 
 def _attach(owner: dict, ref: dict) -> None:
-    fields = owner.get("field_evidence")
+    telemetry = owner.get("_otel")
+    captured_telemetry = isinstance(telemetry, dict) and telemetry.get("profile") == "claude_code"
+    fields = (telemetry if captured_telemetry else owner).get("field_evidence")
     if not isinstance(fields, dict):
         return
     for key in list(fields):
@@ -259,10 +327,14 @@ def _attach(owner: dict, ref: dict) -> None:
         try:
             copied = field_evidence(entry.get("status"), basis=entry.get("basis"), reason=entry.get("reason"), source_refs=entry.get("source_refs", ()))
             refs = copied["source_refs"]
-            copied["source_refs"] = [{**ref, **item, "step_position": ref["step_position"],
-                                      "workflow_index": ref["workflow_index"],
-                                      **({"tool_call_index": ref["tool_call_index"]} if "tool_call_index" in ref else {})}
-                                     for item in refs] if refs else [dict(ref)]
+            if refs:
+                copied["source_refs"] = [{**ref, **item, "step_position": ref["step_position"],
+                                          "workflow_index": ref["workflow_index"],
+                                          **({"tool_call_index": ref["tool_call_index"]} if "tool_call_index" in ref else {})}
+                                         for item in refs]
+            elif not captured_telemetry:
+                copied["source_refs"] = [dict(ref)]
             fields[key] = field_evidence(**copied)
         except (TypeError, ValueError):
-            fields[key] = field_evidence("unknown", basis="invalid_evidence_metadata", reason="malformed_field_evidence", source_refs=[ref])
+            fields[key] = field_evidence("unknown", basis="invalid_evidence_metadata", reason="malformed_field_evidence",
+                                         source_refs=[] if captured_telemetry else [ref])
