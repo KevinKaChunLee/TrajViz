@@ -7,6 +7,7 @@ import html
 from typing import Any
 
 from ..i18n import text as ui_text
+from .labels import PATTERN_LABELS, label_html
 from .milestones import MILESTONE_LABELS
 from .styles import CONVERGE_CSS
 
@@ -192,8 +193,8 @@ def build_comparison_report_html(report: dict) -> str:
     ref_filename = outcome.get("reference_filename") or ref_agent
     cmp_filename = outcome.get("compared_filename") or cmp_agent
     parts.append(f"<thead><tr><th>{ui_text('Metric')}</th>"
-                 f"<th>{_esc(ref_filename)}</th>"
-                 f"<th>{_esc(cmp_filename)}</th></tr></thead>")
+                 f"<th>{_esc(ref_filename)} · {ui_text('Reference')}</th>"
+                 f"<th>{_esc(cmp_filename)} · {ui_text('Compared')}</th></tr></thead>")
     parts.append("<tbody>")
     parts.append(f"<tr><td>{ui_text('Format')}</td>"
                  f"<td>{_esc(outcome.get('reference_format', '—'))}</td>"
@@ -290,7 +291,7 @@ def build_comparison_report_html(report: dict) -> str:
         parts.append('<ul style="font-size:12px;color:var(--ov-muted,#6b7280);margin:0 0 12px 18px;padding:0;">')
         for name, desc in _PATTERN_GLOSSARY:
             parts.append(
-                f'<li style="margin:2px 0;"><code>{_esc(name)}</code> &mdash; {ui_text(desc)}</li>'
+                f'<li style="margin:2px 0;"><b>{label_html(name, PATTERN_LABELS)}</b> &mdash; {ui_text(desc)}</li>'
             )
         parts.append('</ul>')
         # Sort by token cost descending
@@ -304,7 +305,7 @@ def build_comparison_report_html(report: dict) -> str:
                      f"<th>{ui_text('Extra Tokens')}</th><th>{ui_text('Evidence')}</th></tr></thead>")
         parts.append("<tbody>")
         for p in sorted_patterns:
-            ptype = _esc(p.get("type", "unknown"))
+            ptype = label_html(p.get("type", "unknown"), PATTERN_LABELS)
             steps = len(p.get("steps", []))
             tokens = p.get("estimated_extra_cost", {}).get("tokens", 0)
             evidence = "; ".join(p.get("evidence", [])[:3])
