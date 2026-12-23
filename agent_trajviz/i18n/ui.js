@@ -48,7 +48,7 @@
     }
     function plot(node) {
         const metadata = node.layout?.meta?.tv_i18n;
-        if (!metadata || !window.Plotly?.relayout) return;
+        if (!metadata || !window.Plotly?.relayout || figures.get(node)?.pending) return;
         const fingerprint = JSON.stringify(metadata);
         const chrome = value => {
             if (typeof value === "string") return window.tvTranslate(value);
@@ -100,7 +100,8 @@
             ([key, original]) => same(read(node.layout, key), chrome(original)))
             && Object.entries(traceLabels).every(([index, fields]) => Object.entries(fields).every(
                 ([field, original]) => same(node.data?.[Number(index)]?.[field], chrome(original))));
-        if (state.pending || current()) return;
+        // Server-rendered labels often already match on mount.
+        if (current()) return;
         state.pending = true;
         const requested = language;
         const update = {};
@@ -120,7 +121,7 @@
                 await window.Plotly.restyle(node, updates, [Number(index)]);
             }
             succeeded = true;
-        }).catch(() => {}).finally(() => {
+        }).catch(() => { /* A later render can retry a failed update. */ }).finally(() => {
             state.pending = false;
             if (requested !== language || succeeded && (!current()
                     || JSON.stringify(node.layout?.meta?.tv_i18n) !== fingerprint)) plot(node);
@@ -146,7 +147,7 @@
         }
     }
     function apply(root) {
-        if (!(root instanceof Element)) return;
+        if (!(root instanceof Element) || root.isConnected === false) return;
         if (root.matches(tabCaptionSelector)) localizeTabCaption(root);
         root.querySelectorAll(tabCaptionSelector).forEach(localizeTabCaption);
         const alias = {
@@ -155,7 +156,10 @@
             "- or -": "- or -", "- 或 -": "- or -"
         };
         const overflowSelector = "#main-tabs > .tab-wrapper > .overflow-menu > button";
-        const overflowButtons = new Set(root.querySelectorAll(overflowSelector));
+        // Starting each subtree query at #main-tabs can scan the entire
+        // dashboard for every added node, even a leaf in a code block.
+        const overflowButtons = new Set(Array.from(root.querySelectorAll(".overflow-menu > button"))
+            .filter(button => button.matches(overflowSelector)));
         const parentOverflow = root.closest(overflowSelector);
         if (parentOverflow) overflowButtons.add(parentOverflow);
         for (const button of overflowButtons) {
@@ -264,6 +268,7 @@
     function start() {
         apply(document.body);
         new MutationObserver(records => {
+            const graphs = new Set();
             for (const record of records) {
                 if (record.type === "attributes") {
                     // Renderers can update a marker's arguments or restore an
@@ -277,15 +282,20 @@
                 // Gradio can update an existing HTML text node in place. A
                 // child-list observer alone misses refreshed status/findings.
                 const parent = record.target instanceof Element ? record.target : record.target.parentElement;
+                // One redraw can insert thousands of SVG nodes. Their labels
+                // are owned by the graph's metadata, never by HTML markers.
+                const graph = parent?.closest(".js-plotly-plot");
+                if (graph) {
+                    graphs.add(graph);
+                    continue;
+                }
                 const marked = parent?.closest("[data-tv-i18n]");
                 if (marked) mark(marked);
                 const tab = parent?.closest(tabCaptionSelector);
                 if (tab) localizeTabCaption(tab);
                 for (const added of record.addedNodes) apply(added);
-                // Plotly fills a graph div after mounting its descendants.
-                const graph = record.target instanceof Element && record.target.closest(".js-plotly-plot");
-                if (graph) plot(graph);
             }
+            graphs.forEach(plot);
         }).observe(document.body, {childList: true, characterData: true, subtree: true,
             attributes: true, attributeFilter: ["data-tv-i18n", "data-tv-i18n-args", "data-tv-i18n-en", "data-tv-i18n-zh",
                 "data-tv-i18n-attr", "title", "aria-label", "data-help"]});

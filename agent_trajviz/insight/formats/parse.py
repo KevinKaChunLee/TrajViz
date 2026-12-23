@@ -91,13 +91,16 @@ def _is_event_record(raw: dict) -> bool:
     t = raw.get("type")
     if t == "session_meta":
         return True
-    return t == "session" and isinstance(raw.get("id"), str) and bool(raw["id"])
+    return t == "session" and (
+        (isinstance(raw.get("id"), str) and bool(raw["id"]))
+        or (isinstance(raw.get("sessionId"), str) and bool(raw["sessionId"]))
+    )
 
 
 def _unwrap_singleton_object_payload(payload: Any) -> Any:
     """If JSONL parsed as a single object-format dict, treat it as that object.
 
-    Happens when an OpenCode/CodeArts/Cursor/ICode dump is saved as ``.jsonl`` and
+    Happens when an OpenCode/CodeArts/Cursor dump is saved as ``.jsonl`` and
     a trailing truncated line forced the JSONL parser (``json.loads`` of
     the whole file then fails).
     """

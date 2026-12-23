@@ -6,6 +6,8 @@ Report data, filenames, metric keys and pattern identifiers remain unchanged.
 ZH_CN = {
     "# Converge\nCross-agent trajectory comparison and alignment analysis.":
         "# Converge\n跨智能体轨迹比较与对齐分析。",
+    "Cross-agent trajectory comparison and alignment analysis.":
+        "跨智能体轨迹比较与对齐分析。",
     "Reference Trajectory": "参考轨迹",
     "Compared Trajectory": "对比轨迹",
     "Anchor Patch (optional)": "锚点补丁（可选）",
@@ -53,14 +55,11 @@ ZH_CN = {
     "Pattern Frequency": "模式出现频率",
     "Pattern": "模式",
     "Tasks": "任务",
-    "Prevalence": "覆盖比例",
     "Level": "级别",
     "Paired tasks: {paired} · Unpaired before: {before} · Unpaired after: {after}":
         "已配对任务：{paired} · 干预前未配对：{before} · 干预后未配对：{after}",
     "Recommendation:": "建议：",
     "Metric Deltas": "指标变化",
-    "Before": "干预前",
-    "After": "干预后",
     "Delta": "变化量",
     "Direction": "变化方向",
     "Anchor Analysis": "锚点分析",
@@ -76,6 +75,15 @@ ZH_CN = {
     "First Anchor Write": "首次写入锚点",
     "Per-Class Anchor Write Recall": "各文件类别的锚点写入召回率",
     "File Class": "文件类别",
+    "Token rankings use complete recorded totals only. ≥ marks an incomplete subtotal. Estimates are excluded.":
+        "仅使用完整记录的 Token 总数排名。≥ 表示记录不完整的小计，估算值不计入。",
+    "Source files": "源文件",
+    "Test files": "测试文件",
+    "Test fixtures": "测试夹具",
+    "Generated files": "生成文件",
+    "Specifications": "规范文件",
+    "%{hovertext}<br>Recall: %{y}%<extra>Reference</extra>": "%{hovertext}<br>召回率：%{y}%<extra>参考</extra>",
+    "%{hovertext}<br>Recall: %{y}%<extra>Compared</extra>": "%{hovertext}<br>召回率：%{y}%<extra>对比</extra>",
     "Anchor Files": "锚点文件数",
     "Reference Recall": "参考召回率",
     "Compared Recall": "对比召回率",
